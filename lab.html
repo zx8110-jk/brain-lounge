@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>유사도 테스트랩 · 브레인 라운지</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <main class="wrap">
+    <p><a href="./">← 브레인 라운지</a></p>
+    <div class="card">
+      <h1>🧪 유사도 테스트랩</h1>
+      <p class="muted">히든 워드 하나와 비교할 단어들을 넣으면 점수를 보여줘요. 점수가 너무 짜거나 후하면 README 7단계대로 SIM_LOW, SIM_HIGH를 바꿔 주세요.</p>
+      <form id="f">
+        <label>히든 워드</label>
+        <input id="a" value="바다" maxlength="20">
+        <label>비교할 단어 (한 줄에 하나, 최대 30개)</label>
+        <textarea id="b" rows="8">파도
+해변
+물고기
+여름
+소금
+학교
+연필
+대양</textarea>
+        <button class="btn primary" type="submit">점수 보기</button>
+      </form>
+      <div id="out"></div>
+    </div>
+  </main>
+  <script>
+    const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    document.getElementById('f').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const out = document.getElementById('out');
+      out.innerHTML = '<p class="muted">계산 중…</p>';
+      const a = document.getElementById('a').value;
+      const b = document.getElementById('b').value.split('\n').map((s) => s.trim()).filter(Boolean);
+      try {
+        const r = await fetch('/api/similarity', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ a, b }) });
+        const j = await r.json();
+        if (!r.ok) throw new Error(j.error || '오류');
+        const rows = j.results.slice().sort((x, y) => y.raw - x.raw).map((x) => `
+          <tr><td>${esc(x.word)}</td><td>${x.raw.toFixed(4)}</td>
+          <td><div class="bar"><i style="width:${x.score}%"></i><b>${x.score}</b></div></td></tr>`).join('');
+        out.innerHTML = `<p class="muted">현재 설정: SIM_LOW = ${j.low}, SIM_HIGH = ${j.high} (원본 값이 SIM_LOW 이하면 0점, SIM_HIGH 이상이면 99점)</p>
+          <table class="tbl"><thead><tr><th>단어</th><th>원본 값</th><th>게임 점수</th></tr></thead><tbody>${rows}</tbody></table>`;
+      } catch (err) {
+        out.innerHTML = `<p class="error">${esc(err.message)}</p>`;
+      }
+    });
+  </script>
+</body>
+</html>
