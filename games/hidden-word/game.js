@@ -1,20 +1,29 @@
-// 히든 워드 (데블스 플랜: 데드 어게인 5일차 메인 매치 규칙을 바탕으로 한 팬메이드 게임)
+// 히든 워드 (데블스 플랜: 데드 어게인 '히든 워드'를 바탕으로 한 커스텀 게임)
+// 규칙 기준: 사용자 명세서 (2~8명, 2라운드, 출제자당 최대 3차, 정답 6/3/1점, 방어 1/2/3점, 2라운드 2배)
 import {
-  db, ensureUser, ref, set, get, update, push, onValue, onDisconnect, serverTimestamp
+  db, ensureUser, ref, set, get, update, push, onValue, onDisconnect, runTransaction, serverTimestamp
 } from '../../js/firebase.js';
 import { WORDS } from './words.js';
 
-// ───────── 설정값 ─────────
+// ───────── 규칙 값 ─────────
+const MIN_PLAYERS = 2;
 const MAX_PLAYERS = 8;
-const MAX_PHASES = 3;      // 한 출제자당 힌트 단계 (1차 1점, 2차 2점, 3차 3점)
-const SOLVE_SCORE = 95;    // 이 점수 이상 힌트가 나오면 힌트 단계 즉시 종료
-const DEFAULTS = { hintSec: 300, guessSec: 120, hintMax: 10, pieces: 2, reveal: 'top' };
+const WORDS_PER_ENVELOPE = 5;
+const MAX_PHASES = 3;                         // 출제자당 최대 3차
+const SOLVE_SCORE = 95;                       // 이 점수 이상 힌트가 나오면 힌트 단계 즉시 종료
+const HINT_MAX = 10;                          // 차수마다 힌트 최대 10개
+const HINT_SEC = 15 * 60;                     // 힌트 단계 15분
+const GUESS_SEC = 5 * 60;                     // 추리 단계 5분
+const GUESS_POINTS = { 1: 6, 2: 3, 3: 1 };    // 정답자 점수 (1라운드)
+const DEFEND_POINTS = { 1: 1, 2: 2, 3: 3 };   // 출제자 방어 점수 (1라운드)
+const ROUND2_MULT = 2;
+const DEFAULTS = { pieces: 2 };               // 피스 기본 보유량 (기존 규칙 유지, 대기실에서 방장이 변경)
 const CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 
 // ───────── 상태 ─────────
 const app = document.getElementById('app');
 let me = null, code = null, room = null, secret = {}, offset = 0;
-let busy = false, sending = false, lastHtml = '', roomLoaded = false;
+let busy = false, sending = false, claiming = false, lastHtml = '', roomLoaded = false;
 const done = new Set();
 
 // ───────── 도우미 ─────────
@@ -27,13 +36,17 @@ const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch (e) { /* 무
 function shuffle(a) { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
 function genCode() { let s = ''; for (let i = 0; i < 5; i++) s += CODE_CHARS[Math.floor(Math.random() * CODE_CHARS.length)]; return s; }
 const R = (p) => ref(db, `rooms/${code}${p ? '/' + p : ''}`);
-const S = (p) => ref(db, `secrets/${code}/${me.uid}${p ? '/' + p : ''}`);
 const settings = () => ({ ...DEFAULTS, ...((room && room.meta && room.meta.settings) || {}) });
 const isHost = () => room && room.meta && room.meta.host === me.uid;
-const players = () => room.players || {};
-const pname = (uid) => (players()[uid] && players()[uid].name) || '(나간 사람)';
-const online = (uid) => players()[uid] && players()[uid].online !== false;
-const playerIds = () => Object.keys(players()).sort((a, b) => (players()[a].joinedAt || 0) - (players()[b].joinedAt || 0));
+const players = () => (room && room.players) || {};
+const P = (uid) => players()[uid] || {};
+const pname = (uid) => P(uid).name || '(나간 사람)';
+const online = (uid) => !!players()[uid] && P(uid).online !== false;
+const playerIds = () => Object.keys(players()).sort((a, b) => (P(a).joinedAt || 0) - (P(b).joinedAt || 0));
+const mult = (round) => (round === 2 ? ROUND2_MULT : 1);
+// 2라운드는 1라운드 출제 순서의 역순
+const turnOrder = (round) => { const o = (room.game && room.game.order) || []; return round === 2 ? o.slice().reverse() : o; };
+const guessKey = (g) => `${g.id}_${g.round}_${g.turnIdx}_${g.phase}`;
 
 function toast(msg) {
   const t = document.getElementById('toast');
@@ -41,10 +54,10 @@ function toast(msg) {
   clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove('show'), 2600);
 }
 
-// 같은 행동이 두 번 실행되지 않게 막기
+// 같은 행동(점수 계산, 단계 전환 등)이 두 번 실행되지 않게 막기
 function once(name, fn) {
   const g = (room && room.game) || {};
-  const k = `${g.round}-${g.turnIdx}-${g.phase}-${g.stage}-${name}`;
+  const k = `${g.id}-${g.round}-${g.turnIdx}-${g.phase}-${g.stage}-${name}`;
   if (done.has(k) || busy) return;
   done.add(k); busy = true;
   Promise.resolve().then(fn)
@@ -62,7 +75,6 @@ async function init() {
     return;
   }
   onValue(ref(db, '.info/serverTimeOffset'), (s) => { offset = s.val() || 0; });
-
   const c = (new URLSearchParams(location.search).get('room') || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
   if (c) {
     code = c;
@@ -78,7 +90,7 @@ function renderJoin(c) {
     <div class="topbar"><a href="../../">← 브레인 라운지</a></div>
     <div class="card">
       <h1>🔍 히든 워드</h1>
-      <p class="muted">내 단어는 숨기고, 상대의 단어는 찾아내는 게임이에요.</p>
+      <p class="muted">내 단어는 숨기고, 상대의 단어는 찾아내는 게임이에요. (${MIN_PLAYERS}~${MAX_PLAYERS}명)</p>
       <label>닉네임</label>
       <input id="nm" maxlength="10" value="${esc(saved)}" placeholder="예: 동민">
       ${c
@@ -144,25 +156,49 @@ function enterRoom() {
     if (s.val() === true) { onDisconnect(onl).set(false); set(onl, true); }
   });
   onValue(R(), (s) => { room = s.val(); roomLoaded = true; render(); tick(); });
-  onValue(S(), (s) => { secret = s.val() || {}; render(); tick(); });
+  onValue(ref(db, `secrets/${code}/${me.uid}`), (s) => { secret = s.val() || {}; render(); tick(); });
   setInterval(() => { updateTimers(); tick(); }, 1000);
 }
 
 // ───────── 자동 진행 (방장·출제자 화면이 담당) ─────────
 function tick() {
   if (!room || !room.game || !room.meta || room.meta.status !== 'playing') return;
-  const g = room.game, t = room.turn || {}, st = settings();
+  const g = room.game, t = room.turn || {};
 
+  // 봉투 단계: 방장이 고른 봉투의 단어를 각자에게만 전달
+  if (g.stage === 'envelope' && isHost()) {
+    const claims = room.claims || {};
+    const deck = secret.deck || [];
+    const pending = Object.keys(claims).filter((k) => players()[claims[k]] && !P(claims[k]).gotEnv);
+    if (pending.length && deck.length) {
+      once('deal-' + pending.join(','), () => {
+        const upd = {};
+        pending.forEach((k) => {
+          const uid = claims[k];
+          upd[`secrets/${code}/${uid}/envelope`] = deck[Number(k)];
+          upd[`rooms/${code}/players/${uid}/gotEnv`] = true;
+        });
+        return update(ref(db), upd);
+      });
+      return;
+    }
+    const waiting = g.order.filter((u) => online(u) && !P(u).gotEnv);
+    if (!waiting.length) once('toPick', () => update(R('game'), { stage: 'pick' }));
+    return;
+  }
+
+  // 히든 워드 고르기: 모두 고르면 방장이 첫 출제자 차례 시작
   if (g.stage === 'pick' && isHost()) {
-    const waiting = g.order.filter((u) => online(u) && !(players()[u] && players()[u].picked && players()[u].picked[g.round]));
+    const waiting = g.order.filter((u) => online(u) && P(u).gotEnv && !(P(u).picked && P(u).picked[g.round]));
     if (!waiting.length) once('begin', () => beginTurn(0, g.round));
     return;
   }
 
+  // 출제자 화면: 힌트 종료, 채점, 다음 단계
   if (t.presenter === me.uid) {
     if (g.stage === 'hint') {
       const ph = phaseHints();
-      if (now() > g.deadline || ph.length >= st.hintMax || ph.some(([, h]) => h.score >= SOLVE_SCORE)) once('endHint', endHintPhase);
+      if (now() > g.deadline || ph.length >= HINT_MAX || ph.some(([, h]) => h.score >= SOLVE_SCORE)) once('endHint', endHintPhase);
     } else if (g.stage === 'guess') {
       if (allGuessed() || now() > g.deadline) once('grade', grade);
     } else if (g.stage === 'result') {
@@ -179,44 +215,69 @@ function guessers() {
   const g = room.game, t = room.turn || {};
   return g.order.filter((u) => u !== t.presenter && online(u));
 }
+function submittedMap() {
+  const g = room.game;
+  return (room.turn && room.turn.submitted && room.turn.submitted[g.phase]) || {};
+}
 function allGuessed() {
-  const g = room.game, gs = (room.turn && room.turn.guesses && room.turn.guesses[g.phase]) || {};
-  return guessers().every((u) => gs[u]);
+  const sub = submittedMap();
+  return guessers().every((u) => sub[u]);
 }
 
 async function startGame() {
   const ps = playerIds();
-  if (ps.length < 2) { toast('2명 이상 있어야 시작할 수 있어요.'); return; }
+  if (ps.length < MIN_PLAYERS) { toast(`${MIN_PLAYERS}명 이상 있어야 시작할 수 있어요.`); return; }
+  if (ps.length > MAX_PLAYERS) { toast(`최대 ${MAX_PLAYERS}명까지 할 수 있어요.`); return; }
   const st = settings();
   const order = shuffle(ps);
+  const envCount = ps.length + 1;               // 참가자 수 + 1개 (남는 1개는 사용하지 않음)
   const deck = shuffle(WORDS);
+  if (deck.length < envCount * WORDS_PER_ENVELOPE) { toast('단어가 부족해요. words.js에 단어를 추가해 주세요.'); return; }
+  const envelopes = [];
+  for (let i = 0; i < envCount; i++) envelopes.push(deck.slice(i * WORDS_PER_ENVELOPE, (i + 1) * WORDS_PER_ENVELOPE));
   const upd = {};
-  order.forEach((uid, i) => {
-    upd[`secrets/${code}/${uid}/envelope`] = deck.slice(i * 5, i * 5 + 5);
+  ps.forEach((uid) => {
+    upd[`secrets/${code}/${uid}/envelope`] = null;
     upd[`secrets/${code}/${uid}/hidden`] = null;
-    upd[`secrets/${code}/${uid}/hints`] = null;
     upd[`rooms/${code}/players/${uid}/score`] = 0;
     upd[`rooms/${code}/players/${uid}/pieces`] = st.pieces;
     upd[`rooms/${code}/players/${uid}/picked`] = null;
+    upd[`rooms/${code}/players/${uid}/gotEnv`] = null;
   });
-  upd[`rooms/${code}/game`] = { order, round: 1, turnIdx: 0, stage: 'pick', phase: 1, turnOver: false };
+  upd[`secrets/${code}/${me.uid}/deck`] = envelopes;
+  upd[`rooms/${code}/claims`] = null;
+  upd[`rooms/${code}/game`] = { id: Date.now(), order, envCount, round: 1, turnIdx: 0, stage: 'envelope', phase: 1, turnOver: false };
   upd[`rooms/${code}/turn`] = null;
   upd[`rooms/${code}/meta/status`] = 'playing';
   await update(ref(db), upd);
 }
 
+async function claimEnvelope(k) {
+  const claims = room.claims || {};
+  if (Object.values(claims).includes(me.uid) || claiming) return;
+  claiming = true;
+  try {
+    const res = await runTransaction(R('claims/' + k), (cur) => (cur ? undefined : me.uid));
+    if (!res || !res.committed) toast('이미 다른 사람이 고른 봉투예요.');
+  } finally { claiming = false; }
+}
+
 async function pickWord(w) {
   const g = room.game;
+  if (g.stage !== 'pick') return;
+  const env = secret.envelope || [];
+  if (!env.includes(w)) return;
+  if (g.round === 2 && secret.hidden && secret.hidden[1] === w) return toast('1라운드에 쓴 단어는 다시 고를 수 없어요.');
   await update(ref(db), {
     [`secrets/${code}/${me.uid}/hidden/${g.round}`]: w,
     [`rooms/${code}/players/${me.uid}/picked/${g.round}`]: true,
   });
 }
 
-// idx번째 출제자부터 차례 시작 (히든 워드를 안 고른 사람은 건너뜀)
+// idx번째 출제자부터 차례 시작 (히든 워드를 고르지 않은 사람은 건너뜀)
 async function beginTurn(idx, round) {
-  const order = room.game.order;
-  while (idx < order.length && !(players()[order[idx]] && players()[order[idx]].picked && players()[order[idx]].picked[round])) idx++;
+  const order = turnOrder(round);
+  while (idx < order.length && !(P(order[idx]).picked && P(order[idx]).picked[round])) idx++;
   if (idx >= order.length) {
     if (round === 1) {
       await update(R(), { 'game/round': 2, 'game/turnIdx': 0, 'game/stage': 'pick', 'game/phase': 1, 'game/turnOver': false, turn: null });
@@ -227,21 +288,23 @@ async function beginTurn(idx, round) {
   }
   await update(R(), {
     'game/round': round, 'game/turnIdx': idx, 'game/stage': 'hint', 'game/phase': 1, 'game/turnOver': false,
-    'game/deadline': now() + settings().hintSec * 1000,
+    'game/deadline': now() + HINT_SEC * 1000,
     turn: { presenter: order[idx] },
   });
 }
 
 async function submitHint(raw) {
-  const g = room.game, st = settings();
+  const g = room.game;
+  if (g.stage !== 'hint' || (room.turn || {}).presenter !== me.uid) return;
   const w = norm(raw);
   const hidden = secret.hidden && secret.hidden[g.round];
   if (!hidden) return toast('히든 워드를 찾을 수 없어요.');
   if (!isHangulNoun(w)) return toast('힌트는 한글 명사 한 단어로 적어 주세요.');
   if (w === hidden) return toast('히든 워드 자체는 힌트로 낼 수 없어요.');
-  const used = Object.keys((room.turn && room.turn.hints) || {}).map((id) => secret.hints && secret.hints[id]);
+  const used = Object.values((room.turn && room.turn.hints) || {}).map((h) => h.word);
   if (used.includes(w)) return toast('이미 낸 힌트예요.');
-  if (phaseHints().length >= st.hintMax) return;
+  if (phaseHints().length >= HINT_MAX || now() > g.deadline) return toast('이번 차수 힌트는 끝났어요.');
+  if (phaseHints().some(([, h]) => h.score >= SOLVE_SCORE)) return;
   if (sending) return;
   sending = true; render();
   try {
@@ -249,46 +312,57 @@ async function submitHint(raw) {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ a: hidden, b: [w] }),
     });
     const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(j.error || '유사도 계산 실패');
+    if (!r.ok || !j.results || !j.results[0]) throw new Error(j.error || '유사도 계산에 실패했어요. 다시 내 주세요.');
     const score = j.results[0].score;
     const g2 = room.game;
+    // 계산하는 사이 단계가 바뀌었으면 기록하지 않음
     if (g2.stage !== 'hint' || g2.phase !== g.phase || g2.turnIdx !== g.turnIdx || g2.round !== g.round) return;
+    if (phaseHints().length >= HINT_MAX) return;
     const id = push(R('turn/hints')).key;
-    await update(ref(db), {
-      [`secrets/${code}/${me.uid}/hints/${id}`]: w,
-      [`rooms/${code}/turn/hints/${id}`]: { score, phase: g.phase },
-    });
+    await set(R('turn/hints/' + id), { word: w, score, phase: g.phase });
     const inp = document.getElementById('hintIn'); if (inp) inp.value = '';
   } catch (e) { toast('오류: ' + e.message); }
   finally { sending = false; render(); }
 }
 
-// 힌트 단계 끝: 가장 높은 점수의 힌트(또는 설정에 따라 전부)를 공개하고 추리 단계로
+// 힌트 단계 종료: 95점 미달이면 이번 차수 최고 점수 힌트를 '강제 공개'로 표시하고 추리로
 async function endHintPhase() {
-  const g = room.game, st = settings();
   const ph = phaseHints();
-  const texts = secret.hints || {};
-  let reveal = [];
-  if (st.reveal === 'all') reveal = ph;
-  else if (ph.length) reveal = [ph.reduce((a, b) => (b[1].score > a[1].score ? b : a))];
   const upd = {};
-  reveal.forEach(([id]) => { upd[`turn/hints/${id}/word`] = texts[id] || '?'; });
+  const solved = ph.some(([, h]) => h.score >= SOLVE_SCORE);
+  if (!solved && ph.length) {
+    const top = ph.reduce((a, b) => (b[1].score > a[1].score ? b : a));
+    upd[`turn/hints/${top[0]}/forced`] = true;
+  }
   upd['game/stage'] = 'guess';
-  upd['game/deadline'] = now() + st.guessSec * 1000;
+  upd['game/deadline'] = now() + GUESS_SEC * 1000;
   await update(R(), upd);
 }
 
 async function submitGuess() {
-  const g = room.game, me_ = players()[me.uid] || {};
+  const g = room.game, t = room.turn || {}, meP = P(me.uid);
+  if (g.stage !== 'guess' || t.presenter === me.uid || !g.order.includes(me.uid)) return;
+  if (submittedMap()[me.uid]) return toast('이미 제출했어요.');
+  if (now() > g.deadline) return toast('추리 시간이 끝났어요.');
   const w1 = norm(document.getElementById('g1').value);
-  const usePiece = document.getElementById('usePiece') && document.getElementById('usePiece').checked;
+  const pieceBox = document.getElementById('usePiece');
+  const usePiece = !!(pieceBox && pieceBox.checked);
   const w2 = usePiece ? norm(document.getElementById('g2').value) : '';
   if (!w1) return toast('정답이라고 생각하는 단어를 적어 주세요.');
-  if (usePiece && !w2) return toast('피스를 쓰려면 두 번째 단어도 적어 주세요.');
-  if (usePiece && (me_.pieces || 0) < 1) return toast('남은 피스가 없어요.');
+  if (usePiece) {
+    if ((meP.pieces || 0) < 1) return toast('남은 피스가 없어요.');
+    if (t.pieceUsed && t.pieceUsed[me.uid]) return toast('이 히든 워드에는 이미 피스를 썼어요.');
+    if (!w2) return toast('피스를 쓰려면 추가 답안도 적어 주세요.');
+    if (w2 === w1) return toast('추가 답안은 첫 답과 달라야 해요.');
+  }
   const words = usePiece ? [w1, w2] : [w1];
-  const upd = { [`turn/guesses/${g.phase}/${me.uid}`]: { words, piece: !!usePiece } };
-  if (usePiece) upd[`players/${me.uid}/pieces`] = (me_.pieces || 0) - 1;
+  // 답안은 본인과 출제자만 읽을 수 있는 곳에 저장 (다른 참가자에게 실시간 노출 안 됨)
+  await set(ref(db, `guesses/${code}/${me.uid}/${guessKey(g)}`), { words, piece: usePiece });
+  const upd = { [`turn/submitted/${g.phase}/${me.uid}`]: true };
+  if (usePiece) {
+    upd[`players/${me.uid}/pieces`] = (meP.pieces || 0) - 1;
+    upd[`turn/pieceUsed/${me.uid}`] = true;
+  }
   await update(R(), upd);
 }
 
@@ -296,33 +370,46 @@ async function grade() {
   const g = room.game, t = room.turn || {};
   const hiddenRaw = secret.hidden && secret.hidden[g.round];
   const hidden = norm(hiddenRaw);
-  const mult = g.round === 2 ? 2 : 1;
-  const gs = (t.guesses && t.guesses[g.phase]) || {};
-  const correct = Object.keys(gs).filter((u) => (gs[u].words || []).some((w) => norm(w) === hidden));
+  const m = mult(g.round);
+  const sub = submittedMap();
+  const key = guessKey(g);
+  const reveals = {};
+  const correct = [];
+  for (const u of g.order) {
+    if (u === t.presenter) continue;
+    if (!sub[u]) { if (players()[u]) reveals[u] = { none: true }; continue; }
+    const s = await get(ref(db, `guesses/${code}/${u}/${key}`));
+    const v = s.val() || { words: [] };
+    const ok = (v.words || []).some((w) => norm(w) === hidden);
+    reveals[u] = { words: v.words || [], piece: !!v.piece, correct: ok };
+    if (ok) correct.push(u);
+  }
   const upd = {};
   let award, turnOver;
   if (correct.length) {
-    correct.forEach((u) => { upd[`players/${u}/score`] = ((players()[u] && players()[u].score) || 0) + mult; });
-    award = { type: 'solved', uids: correct, points: mult };
-    turnOver = true;
+    const pts = GUESS_POINTS[g.phase] * m;
+    correct.forEach((u) => { upd[`players/${u}/score`] = (P(u).score || 0) + pts; });
+    award = { type: 'solved', uids: correct, points: pts };
+    turnOver = true;                            // 정답자가 나오면 출제자 턴 종료, 방어 점수 없음
   } else {
-    const pts = g.phase * mult;
-    upd[`players/${me.uid}/score`] = ((players()[me.uid] && players()[me.uid].score) || 0) + pts;
-    award = { type: 'fail', points: pts };
+    const pts = DEFEND_POINTS[g.phase] * m;
+    upd[`players/${me.uid}/score`] = (P(me.uid).score || 0) + pts;
+    award = { type: 'defend', points: pts };
     turnOver = g.phase >= MAX_PHASES;
   }
   if (turnOver) upd['turn/answer'] = hiddenRaw;
+  upd[`turn/reveals/${g.phase}`] = reveals;
   upd[`turn/results/${g.phase}`] = award;
   upd['game/stage'] = 'result';
   upd['game/turnOver'] = turnOver;
-  upd['game/resultUntil'] = now() + (turnOver ? 9000 : 7000);
+  upd['game/resultUntil'] = now() + (turnOver ? 10000 : 8000);
   await update(R(), upd);
 }
 
 async function advance() {
   const g = room.game;
   if (!g.turnOver) {
-    await update(R('game'), { stage: 'hint', phase: g.phase + 1, deadline: now() + settings().hintSec * 1000 });
+    await update(R('game'), { stage: 'hint', phase: g.phase + 1, deadline: now() + HINT_SEC * 1000 });
     return;
   }
   await beginTurn(g.turnIdx + 1, g.round);
@@ -331,13 +418,14 @@ async function advance() {
 // ───────── 화면 ─────────
 function rulesCard() {
   return `<details class="card"><summary>게임 방법</summary><ul>
-    <li>각자 단어 5개가 든 봉투를 받고, 그중 하나를 <b>히든 워드</b>로 몰래 골라요.</li>
-    <li>모두 한 번씩 출제자가 돼요. 출제자는 히든 워드와 관련된 <b>한글 명사</b> 힌트를 최대 10개 내요. (고유명사는 쓰지 않기로 약속해요.)</li>
-    <li>힌트를 낼 때마다 AI가 히든 워드와의 <b>유사도(0~100)</b>를 매겨요. 다른 사람에게는 점수만 보여요.</li>
-    <li>${SOLVE_SCORE}점 이상 힌트가 나오면 바로 힌트가 끝나요. 힌트 단계가 끝나면 <b>점수가 가장 높은 힌트 1개</b>가 공개돼요.</li>
-    <li>나머지 사람은 정답을 적어 동시에 공개해요. <b>피스</b> 1개를 쓰면 단어를 1개 더 적을 수 있어요.</li>
-    <li>맞힌 사람은 <b>+1점</b>, 그 출제자 차례는 끝나요. 아무도 못 맞히면 출제자가 1차 +1, 2차 +2, 3차 +3점을 얻고 다음 힌트 단계로 넘어가요.</li>
-    <li>2라운드는 남은 단어 4개 중 새 히든 워드를 고르고, <b>점수가 2배</b>예요.</li>
+    <li>${MIN_PLAYERS}~${MAX_PLAYERS}명. 참가자 수보다 1개 많은 봉투(각 단어 ${WORDS_PER_ENVELOPE}개) 중 하나를 고르고, 그 안에서 <b>히든 워드</b>를 몰래 골라요.</li>
+    <li>2라운드 동안 모두 라운드마다 한 번씩 출제자가 돼요. 1라운드 순서는 무작위, <b>2라운드는 1라운드의 역순</b>이에요.</li>
+    <li>출제자는 한글 명사 힌트를 내요. 힌트와 AI 유사도(0~100)는 모두에게 공개돼요.</li>
+    <li>${SOLVE_SCORE}점 이상 힌트가 나오면 힌트 단계가 바로 끝나요. 아니면 <b>${HINT_MAX}개 또는 15분</b>이 될 때까지 계속 내야 하고, 끝나면 최고 점수 힌트가 <b>강제 공개</b>로 표시돼요.</li>
+    <li>추리 5분: 나머지 사람이 답을 적어 동시에 공개해요. <b>피스</b> 1개로 한 히든 워드당 1번, 추가 답안을 낼 수 있어요.</li>
+    <li>정답자 점수: 1차 <b>6점</b>, 2차 <b>3점</b>, 3차 <b>1점</b> (맞히면 그 출제자 차례 끝)</li>
+    <li>아무도 못 맞히면 출제자 방어 점수: 1차 <b>1점</b>, 2차 <b>2점</b>, 3차 <b>3점</b> (누적, 최대 3차)</li>
+    <li>2라운드는 모든 점수 <b>2배</b>예요.</li>
   </ul></details>`;
 }
 
@@ -346,10 +434,10 @@ function topbar() {
 }
 
 function scoreboard() {
-  const ids = playerIds().sort((a, b) => (players()[b].score || 0) - (players()[a].score || 0));
+  const ids = playerIds().sort((a, b) => (P(b).score || 0) - (P(a).score || 0));
   const showPieces = room.meta.status !== 'lobby';
   return `<div class="card"><h2>점수</h2><ul class="players">${ids.map((u) => {
-    const p = players()[u];
+    const p = P(u);
     return `<li><span><i class="dot ${online(u) ? '' : 'off'}"></i>${esc(p.name)}${u === room.meta.host ? '<span class="badge">방장</span>' : ''}${u === me.uid ? '<span class="badge me">나</span>' : ''}</span>
       <span>${showPieces ? `<span class="muted">피스 ${p.pieces || 0}</span> · ` : ''}<span class="score">${p.score || 0}점</span></span></li>`;
   }).join('')}</ul></div>`;
@@ -358,8 +446,7 @@ function scoreboard() {
 function lobbyView() {
   const st = settings(), host = isHost(), n = playerIds().length;
   const link = `${location.origin}${location.pathname}?room=${code}`;
-  const opt = (key, list, fmt) => list.map((v) => `<option value="${v}" ${String(st[key]) === String(v) ? 'selected' : ''}>${fmt(v)}</option>`).join('');
-  const min = (s) => (s >= 60 ? `${s / 60}분` : `${s}초`);
+  const opt = [0, 1, 2, 3, 5].map((v) => `<option value="${v}" ${Number(st.pieces) === v ? 'selected' : ''}>${v}개</option>`).join('');
   return `
   <div class="card">
     <h1>🔍 히든 워드 대기실</h1>
@@ -368,36 +455,50 @@ function lobbyView() {
   </div>
   <div class="card">
     <h2>설정 ${host ? '' : '<span class="muted">(방장만 바꿀 수 있어요)</span>'}</h2>
-    <div class="grid2">
-      <div><label>힌트 시간 (단계마다)</label><select data-setting="hintSec" ${host ? '' : 'disabled'}>${opt('hintSec', [60, 120, 180, 300, 600, 900], min)}</select></div>
-      <div><label>추리 시간</label><select data-setting="guessSec" ${host ? '' : 'disabled'}>${opt('guessSec', [30, 60, 120, 180, 300], min)}</select></div>
-      <div><label>1인당 피스</label><select data-setting="pieces" ${host ? '' : 'disabled'}>${opt('pieces', [0, 1, 2, 3, 5], (v) => v + '개')}</select></div>
-      <div><label>힌트 공개 방식</label><select data-setting="reveal" data-type="str" ${host ? '' : 'disabled'}>${opt('reveal', ['top', 'all'], (v) => (v === 'top' ? '최고 점수 1개만 (원작)' : '전부 공개 (쉬움)'))}</select></div>
-    </div>
-    <p class="muted">원작은 힌트 15분, 추리 5분이에요.</p>
+    <label>1인당 피스</label><select data-setting="pieces" ${host ? '' : 'disabled'}>${opt}</select>
+    <p class="muted">힌트 차수마다 최대 ${HINT_MAX}개 · 15분, 추리 5분</p>
     ${host
-      ? `<button class="btn primary block" data-act="start" ${n < 2 ? 'disabled' : ''}>${n < 2 ? '2명 이상 모이면 시작할 수 있어요' : '게임 시작'}</button>`
+      ? `<button class="btn primary block" data-act="start" ${n < MIN_PLAYERS ? 'disabled' : ''}>${n < MIN_PLAYERS ? `${MIN_PLAYERS}명 이상 모이면 시작할 수 있어요` : '게임 시작'}</button>`
       : '<p class="muted">방장이 시작하기를 기다리는 중…</p>'}
   </div>
   ${rulesCard()}`;
+}
+
+function envelopeView() {
+  const g = room.game, claims = room.claims || {};
+  const myK = Object.keys(claims).find((k) => claims[k] === me.uid);
+  const waiting = g.order.filter((u) => online(u) && !P(u).gotEnv).map(pname);
+  let body;
+  if (!g.order.includes(me.uid)) body = '<p class="muted">이번 판에는 참여하지 않아요.</p>';
+  else if (myK != null) body = `<p>봉투 <b>${Number(myK) + 1}번</b>을 골랐어요. ${secret.envelope ? '' : '단어를 받는 중…'}</p>
+      <p class="muted">다른 사람이 고르기를 기다리는 중… (${waiting.map(esc).join(', ') || '곧 시작해요'})</p>`;
+  else {
+    const btns = [];
+    for (let k = 0; k < g.envCount; k++) {
+      const taken = !!claims[k];
+      btns.push(`<button class="btn word-btn" data-act="envelope" data-k="${k}" ${taken ? 'disabled' : ''}>✉️ ${k + 1}${taken ? '<br><small>선택됨</small>' : ''}</button>`);
+    }
+    body = `<p>봉투 하나를 골라 주세요. 봉투마다 단어 ${WORDS_PER_ENVELOPE}개가 들어 있고, 안의 단어는 나만 볼 수 있어요.</p><div class="words">${btns.join('')}</div>`;
+  }
+  return `<div class="card"><h1>✉️ 봉투 고르기</h1>${body}</div>`;
 }
 
 function pickView() {
   const g = room.game;
   const env = secret.envelope || [];
   const prev = secret.hidden && secret.hidden[1];
-  const mine = players()[me.uid] && players()[me.uid].picked && players()[me.uid].picked[g.round];
-  const waiting = g.order.filter((u) => online(u) && !(players()[u] && players()[u].picked && players()[u].picked[g.round]));
+  const mine = P(me.uid).picked && P(me.uid).picked[g.round];
+  const waiting = g.order.filter((u) => online(u) && P(u).gotEnv && !(P(u).picked && P(u).picked[g.round]));
   const words = g.round === 2 ? env.filter((w) => w !== prev) : env;
   let body;
-  if (!g.order.includes(me.uid)) body = '<p class="muted">이번 판에는 참여하지 않아요. 구경해 주세요!</p>';
+  if (!g.order.includes(me.uid) || !P(me.uid).gotEnv) body = '<p class="muted">이번 판에는 출제하지 않아요. 추리에는 참여할 수 있어요.</p>';
   else if (mine) body = `<div class="secret">내 히든 워드: <b>${esc(secret.hidden && secret.hidden[g.round])}</b></div><p class="muted">다른 사람이 고르기를 기다리는 중… (${waiting.map(pname).map(esc).join(', ') || '곧 시작해요'})</p>`;
   else body = `<p>봉투 속 단어 중 <b>${g.round}라운드 히든 워드</b>를 하나 골라 주세요. 다른 사람에게는 보이지 않아요.</p>
     <div class="words">${words.map((w) => `<button class="btn word-btn" data-act="pick" data-w="${esc(w)}">${esc(w)}</button>`).join('')}</div>`;
-  return `<div class="card"><h1>✉️ ${g.round}라운드 ${g.round === 2 ? '<span class="badge">점수 2배</span>' : ''}</h1>${body}</div>`;
+  return `<div class="card"><h1>✉️ ${g.round}라운드 ${g.round === 2 ? '<span class="badge">점수 2배 · 역순</span>' : ''}</h1>${body}</div>`;
 }
 
-function hintList(amP) {
+function hintList() {
   const t = room.turn || {}, hints = t.hints || {};
   const ids = Object.keys(hints).sort();
   if (!ids.length) return '<p class="muted">아직 힌트가 없어요.</p>';
@@ -406,78 +507,80 @@ function hintList(amP) {
     const h = hints[id];
     if (h.phase !== curPhase) { if (curPhase) html += '</ul>'; curPhase = h.phase; n = 0; html += `<h3>${h.phase}차 힌트</h3><ul class="hints">`; }
     n++;
-    const myText = amP && secret.hints && secret.hints[id];
-    const word = h.word || myText;
-    html += `<li><span class="n">${n}</span>
-      <span class="w ${word ? (h.word ? 'rev' : '') : 'hidden'}">${word ? esc(word) : '???'}</span>
+    html += `<li class="${h.forced ? 'forced' : ''}"><span class="n">${n}</span>
+      <span class="w">${esc(h.word)}${h.forced ? ' <span class="badge forced-badge">강제 공개</span>' : ''}</span>
       <div class="bar ${h.score >= SOLVE_SCORE ? 'hot' : ''}"><i style="width:${h.score}%"></i><b>${h.score}</b></div></li>`;
   });
   return html + '</ul>';
 }
 
 function turnView() {
-  const g = room.game, t = room.turn || {}, st = settings();
+  const g = room.game, t = room.turn || {};
   const pres = t.presenter, amP = pres === me.uid, inGame = g.order.includes(me.uid);
-  const meP = players()[me.uid] || {};
+  const meP = P(me.uid);
+  const order = turnOrder(g.round);
   let main = '';
 
   if (g.stage === 'hint') {
     const ph = phaseHints();
     if (amP) {
-      main = `<p>히든 워드와 관련된 한글 명사를 힌트로 내세요. 너무 가까우면 다들 맞히고, 너무 멀면 아무도 못 맞혀요.</p>
+      main = `<p>히든 워드와 관련된 한글 명사를 힌트로 내세요. 힌트와 점수는 모두에게 공개돼요.</p>
         <form data-act="hint" class="row"><input id="hintIn" maxlength="12" autocomplete="off" placeholder="힌트 단어" ${sending ? 'disabled' : ''}>
         <button class="btn primary" type="submit" ${sending ? 'disabled' : ''}>${sending ? '계산 중…' : '내기'}</button></form>
-        <p class="muted">${ph.length}/${st.hintMax}개 · ${SOLVE_SCORE}점 이상이 나오면 바로 끝나요.</p>
-        <button class="btn ghost" data-act="endHint">힌트 그만 내고 추리로 넘기기</button>`;
+        <p class="muted">${ph.length}/${HINT_MAX}개 · ${SOLVE_SCORE}점 이상이 나오거나 ${HINT_MAX}개·15분이 되면 추리로 넘어가요.</p>`;
     } else {
-      main = `<p><b>${esc(pname(pres))}</b>님이 힌트를 내는 중이에요. 힌트 단어는 가려지고 점수만 보여요.</p>`;
+      main = `<p><b>${esc(pname(pres))}</b>님이 힌트를 내는 중이에요. (${ph.length}/${HINT_MAX}개)</p>`;
     }
   } else if (g.stage === 'guess') {
-    const gs = (t.guesses && t.guesses[g.phase]) || {};
-    const done_ = guessers().filter((u) => gs[u]).map(pname);
+    const sub = submittedMap();
+    const doneList = guessers().filter((u) => sub[u]).map(pname);
+    const pieceOk = (meP.pieces || 0) > 0 && !(t.pieceUsed && t.pieceUsed[me.uid]);
     if (amP || !inGame) {
-      main = `<p>다른 사람들이 정답을 적는 중이에요.</p><p class="muted">제출: ${done_.map(esc).join(', ') || '아직 없음'} (${done_.length}/${guessers().length})</p>`;
-    } else if (gs[me.uid]) {
-      main = `<p>제출 완료: <b>${gs[me.uid].words.map(esc).join(', ')}</b></p><p class="muted">모두 제출하면 동시에 공개돼요. (${done_.length}/${guessers().length})</p>`;
+      main = `<p>다른 사람들이 정답을 적는 중이에요.</p><p class="muted">제출: ${doneList.map(esc).join(', ') || '아직 없음'} (${doneList.length}/${guessers().length})</p>`;
+    } else if (sub[me.uid]) {
+      main = `<p>제출 완료!</p><p class="muted">시간이 끝나거나 모두 제출하면 동시에 공개돼요. (${doneList.length}/${guessers().length})</p>`;
     } else {
       main = `<p><b>${esc(pname(pres))}</b>님의 히든 워드는 뭘까요?</p>
         <form data-act="guess">
           <input id="g1" maxlength="12" autocomplete="off" placeholder="정답 단어">
-          ${(meP.pieces || 0) > 0 ? `<label class="check"><input type="checkbox" id="usePiece"> 피스 1개 써서 한 단어 더 적기 (남은 피스 ${meP.pieces})</label>
-          <input id="g2" maxlength="12" autocomplete="off" placeholder="두 번째 단어 (피스 사용 시)">` : ''}
+          ${pieceOk ? `<label class="check"><input type="checkbox" id="usePiece"> 피스 1개 써서 추가 답안 내기 (남은 피스 ${meP.pieces}, 이 히든 워드에 1번만)</label>
+          <input id="g2" maxlength="12" autocomplete="off" placeholder="추가 답안 (피스 사용 시)">` : `<p class="muted">${(meP.pieces || 0) > 0 ? '이 히든 워드에는 이미 피스를 썼어요.' : '남은 피스가 없어요.'}</p>`}
           <button class="btn primary block" type="submit">제출</button>
         </form>`;
     }
   } else if (g.stage === 'result') {
     const res = (t.results && t.results[g.phase]) || {};
-    const gs = (t.guesses && t.guesses[g.phase]) || {};
-    const ans = norm(t.answer);
-    const list = Object.keys(gs).map((u) => `<li>${esc(pname(u))}: ${gs[u].words.map((w) => (ans && norm(w) === ans ? `<span class="ok">${esc(w)} ✓</span>` : esc(w))).join(', ')}${gs[u].piece ? ' <span class="badge">피스</span>' : ''}</li>`).join('');
+    const rv = (t.reveals && t.reveals[g.phase]) || {};
+    const list = Object.keys(rv).map((u) => {
+      const v = rv[u];
+      if (v.none) return `<li>${esc(pname(u))}: <span class="muted">무응답</span></li>`;
+      return `<li>${esc(pname(u))}: ${(v.words || []).map((w) => (t.answer && norm(w) === norm(t.answer) ? `<span class="ok">${esc(w)} ✓</span>` : esc(w))).join(', ')}${v.piece ? ' <span class="badge">피스</span>' : ''}</li>`;
+    }).join('');
     main = res.type === 'solved'
       ? `<p class="result good">🎉 ${res.uids.map(pname).map(esc).join(', ')} 정답! ${res.uids.length > 1 ? '각각 ' : ''}+${res.points}점</p>`
-      : `<p class="result">아무도 못 맞혔어요. 출제자 ${esc(pname(pres))} +${res.points}점</p>${g.turnOver ? '' : `<p class="muted">곧 ${g.phase + 1}차 힌트가 시작돼요.</p>`}`;
+      : `<p class="result">아무도 못 맞혔어요. 출제자 ${esc(pname(pres))} 방어 +${res.points}점</p>${g.turnOver ? '' : `<p class="muted">곧 ${g.phase + 1}차 힌트가 시작돼요.</p>`}`;
     if (t.answer) main += `<p class="answer">히든 워드: <b>${esc(t.answer)}</b></p>`;
-    main += `<h3>제출한 답</h3><ul class="guess-list">${list || '<li class="muted">제출한 사람이 없어요</li>'}</ul>`;
+    main += `<h3>제출한 답</h3><ul class="guess-list">${list || '<li class="muted">추리할 사람이 없어요</li>'}</ul>`;
   }
 
   const deadline = g.stage === 'result' ? g.resultUntil : g.deadline;
-  const stageName = { hint: `${g.phase}차 힌트`, guess: `${g.phase}차 추리`, result: '결과' }[g.stage] || '';
+  const stageName = { hint: `${g.phase}차 힌트`, guess: `${g.phase}차 추리`, result: `${g.phase}차 결과` }[g.stage] || '';
   const presOff = !online(pres);
   return `
   <div class="card">
     <div class="status"><h2>${g.round}라운드${g.round === 2 ? ' (2배)' : ''} · ${stageName}</h2><span class="timer" data-deadline="${deadline || 0}"></span></div>
-    <p class="muted">출제자: <b>${esc(pname(pres))}</b> · ${g.turnIdx + 1}/${g.order.length}번째 차례</p>
+    <p class="muted">출제자: <b>${esc(pname(pres))}</b> · ${g.turnIdx + 1}/${order.length}번째 차례</p>
     ${amP ? `<div class="secret">내 히든 워드: <b>${esc(secret.hidden && secret.hidden[g.round])}</b></div>` : ''}
     ${main}
   </div>
-  <div class="card"><h2>힌트</h2>${hintList(amP)}</div>
+  <div class="card"><h2>힌트</h2>${hintList()}</div>
   ${isHost() && !amP ? `<div class="card">${presOff ? '<p class="error">출제자 연결이 끊겼어요.</p>' : ''}<button class="btn danger" data-act="skip">이 출제자 차례 건너뛰기 (점수 없음)</button></div>` : ''}`;
 }
 
 function endView() {
-  const ids = playerIds().sort((a, b) => (players()[b].score || 0) - (players()[a].score || 0));
-  const top = ids.length ? players()[ids[0]].score || 0 : 0;
-  const winners = ids.filter((u) => (players()[u].score || 0) === top).map(pname);
+  const ids = playerIds().sort((a, b) => (P(b).score || 0) - (P(a).score || 0));
+  const top = ids.length ? P(ids[0]).score || 0 : 0;
+  const winners = ids.filter((u) => (P(u).score || 0) === top).map(pname);
   return `<div class="card"><h1>🏆 게임 끝</h1><p class="result good">우승: ${winners.map(esc).join(', ')} (${top}점)</p>
     ${isHost() ? '<button class="btn primary block" data-act="lobby">대기실로 돌아가서 다시 하기</button>' : '<p class="muted">방장이 다시 시작할 수 있어요.</p>'}</div>`;
 }
@@ -492,6 +595,7 @@ function render() {
   let html = topbar();
   if (room.meta.status === 'lobby') html += lobbyView();
   else if (g.stage === 'end' || room.meta.status === 'ended') html += endView();
+  else if (g.stage === 'envelope') html += envelopeView();
   else if (g.stage === 'pick') html += pickView();
   else html += turnView();
   html += scoreboard();
@@ -533,17 +637,13 @@ const actions = {
       .catch(() => { const el = document.getElementById('link'); el.select(); toast('링크를 길게 눌러 복사해 주세요.'); });
   },
   start: () => { if (isHost()) startGame().catch((e) => toast('오류: ' + e.message)); },
+  envelope: (d) => claimEnvelope(Number(d.k)).catch((e) => toast('오류: ' + e.message)),
   pick: (d) => pickWord(d.w).catch((e) => toast('오류: ' + e.message)),
   hint: () => submitHint(document.getElementById('hintIn').value),
-  endHint: () => {
-    if (!phaseHints().length && !confirmEmpty()) return;
-    once('endHint', endHintPhase);
-  },
   guess: () => submitGuess().catch((e) => toast('오류: ' + e.message)),
   skip: () => { if (isHost()) once('skip', () => beginTurn(room.game.turnIdx + 1, room.game.round)); },
-  lobby: () => { if (isHost()) update(R(), { 'meta/status': 'lobby', game: null, turn: null }); },
+  lobby: () => { if (isHost()) update(R(), { 'meta/status': 'lobby', game: null, turn: null, claims: null }); },
 };
-function confirmEmpty() { toast('힌트를 하나 이상 내야 넘길 수 있어요.'); return false; }
 
 app.addEventListener('click', (e) => {
   const b = e.target.closest('[data-act]');
@@ -559,7 +659,7 @@ app.addEventListener('submit', (e) => {
 app.addEventListener('change', (e) => {
   const el = e.target;
   if (!el.dataset.setting || !isHost()) return;
-  const v = el.dataset.type === 'str' ? el.value : Number(el.value);
+  const v = Number(el.value);
   const upd = { [`meta/settings/${el.dataset.setting}`]: v };
   if (el.dataset.setting === 'pieces') playerIds().forEach((u) => { upd[`players/${u}/pieces`] = v; });
   update(R(), upd);
