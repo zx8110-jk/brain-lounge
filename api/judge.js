@@ -5,7 +5,7 @@
 // 응답: { results: [{ word, score, band, aiScore, adjusted }], model }
 
 // 쓸 수 있는 모델을 앞에서부터 차례로 시도 (Vercel 환경변수 JUDGE_MODEL로 직접 지정 가능)
-const MODELS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.6-flash', 'gemini-2.5-flash'];
+const MODELS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-flash-lite', 'gemini-3.6-flash', 'gemini-2.5-flash'];
 let workingModel = null;
 
 // 5단계 구간 [최저, 최고]
@@ -65,7 +65,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function callModel(model, prompt, key) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
   let lastErr;
-  // 429(사용량 초과)·5xx·네트워크 오류는 짧게 2번까지 다시 시도
+  // 5xx·네트워크 오류는 짧게 2번까지 다시 시도
   for (let attempt = 0; attempt < 3; attempt++) {
     if (attempt) await sleep(attempt === 1 ? 700 : 1500);
     let resp, j;
@@ -83,8 +83,8 @@ async function callModel(model, prompt, key) {
     if (!resp.ok) {
       const err = new Error((j && j.error && j.error.message) || `Gemini 오류 (${resp.status})`);
       err.status = resp.status;
-      if (resp.status === 429 || resp.status >= 500) { lastErr = err; continue; }
-      throw err;                               // 400·403·404 등은 재시도해도 같으니 바로 다음 모델로
+      if (resp.status >= 500) { lastErr = err; continue; }   // 일시적 서버 오류만 같은 모델로 재시도
+      throw err;   // 429(분당 사용량 초과)·400·403·404는 바로 다음 모델로 (모델마다 무료 사용량이 따로 계산됨)
     }
     const parts = (((j.candidates || [])[0] || {}).content || {}).parts || [];
     const text = parts.filter((p) => !p.thought && typeof p.text === 'string').map((p) => p.text).join('');
@@ -139,8 +139,7 @@ module.exports = async (req, res) => {
       workingModel = model;
       return res.status(200).json({ results, model });
     } catch (e) {
-      lastErr = e;
-      if (e.status === 429 || (e.status && e.status >= 500)) break;   // 재시도까지 실패한 사용량·서버 오류는 중단
+      lastErr = e;   // 사용량 초과(429)나 모델 오류면 다음 모델로 계속
     }
   }
   return res.status(502).json({ error: lastErr ? lastErr.message : '알 수 없는 오류' });
