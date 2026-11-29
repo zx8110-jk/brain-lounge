@@ -6,27 +6,25 @@
 
 const MODEL = 'gemini-embedding-001';
 const URL = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:batchEmbedContents`;
-const cache = new Map(); // 서버가 켜져 있는 동안 같은 단어 임베딩 재사용
-
-function num(v, d) {
-  const n = parseFloat(v);
-  return Number.isFinite(n) ? n : d;
+const cache = new Map();
+// 같은 글자 보정 (judge.js와 같은 규칙, 완화판)
+//  히든 워드 전체 포함: 최소 85점 / 일부 글자만 겹침: 40점 이상일 때만 최소 80점
+function partialOverlap(a, w) {
+  if (a.length <= 2) return [...new Set(a)].some((ch) => w.includes(ch));
+  for (let i = 0; i + 2 <= a.length; i++) if (w.includes(a.slice(i, i + 2))) return true;
+  return false;
 }
-
-function cosine(a, b) {
-  let dot = 0, na = 0, nb = 0;
-  for (let i = 0; i < a.length; i++) {
-    dot += a[i] * b[i];
-    na += a[i] * a[i];
-    nb += b[i] * b[i];
-  }
-  return dot / (Math.sqrt(na) * Math.sqrt(nb) || 1);
+function applyCharFloor(a, w, score) {
+  if (w.includes(a)) return Math.max(score, 85);
+  if (partialOverlap(a, w) && score >= 40) return Math.max(score, 80);
+  return score;
 }
 
 async function callGemini(texts, key, withTaskType) {
   const body = {
     requests: texts.map((t) => {
-      const r = { model: `models/${MODEL}`, content: { parts: [{ text: t }] } };
+      // '단어:'를 앞에 붙이면 '돈', '비'처럼 짧은 단어도 뜻을 더 잘 구분해요 (실측으로 확인)
+      const r = { model: `models/${MODEL}`, content: { parts: [{ text: `단어: ${t}` }] } };
       if (withTaskType) r.taskType = 'SEMANTIC_SIMILARITY';
       return r;
     }),
@@ -72,8 +70,8 @@ module.exports = async (req, res) => {
   const list = (Array.isArray(body.b) ? body.b : [body.b]).map(clean).filter(Boolean).slice(0, 30);
   if (!a || !list.length) return res.status(400).json({ error: '단어를 넣어 주세요' });
 
-  const low = num(process.env.SIM_LOW, 0.6);
-  const high = num(process.env.SIM_HIGH, 0.92);
+  const low = num(process.env.SIM_LOW, 0.82);
+  const high = num(process.env.SIM_HIGH, 0.94);
 
   try {
     const uniq = [...new Set([a, ...list])];
@@ -85,7 +83,9 @@ module.exports = async (req, res) => {
       let s = (raw - low) / (high - low || 1);
       s = Math.max(0, Math.min(1, s));
       // 완전히 같은 단어만 100점, 나머지는 최대 99점
-      return { word: w, raw: Math.round(raw * 10000) / 10000, score: Math.min(99, Math.round(s * 100)) };
+      let score = Math.min(99, Math.round(s * 100));
+      score = applyCharFloor(a, w, score);
+      return { word: w, raw: Math.round(raw * 10000) / 10000, score };
     });
     return res.status(200).json({ results, low, high, model: MODEL });
   } catch (e) {

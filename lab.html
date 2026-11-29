@@ -5,50 +5,67 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>유사도 테스트랩 · 브레인 라운지</title>
   <link rel="stylesheet" href="css/style.css">
+  <style>
+    .tbl td.num { width: auto; text-align: right; font-variant-numeric: tabular-nums; }
+    .tbl th.num { text-align: right; }
+    .hi { color: var(--accent); font-weight: 700; }
+    .diff { font-size: .8rem; color: var(--muted); }
+  </style>
 </head>
 <body>
   <main class="wrap">
     <p><a href="./">← 브레인 라운지</a></p>
     <div class="card">
       <h1>🧪 유사도 테스트랩</h1>
-      <p class="muted">히든 워드 하나와 비교할 단어들을 넣으면 점수를 보여줘요. 점수가 너무 짜거나 후하면 README 7단계대로 SIM_LOW, SIM_HIGH를 바꿔 주세요.</p>
+      <p class="muted">히든 워드 하나와 비교할 단어들을 넣으면 <b>지금 방식(숫자 비교)</b>과 <b>AI 심판 방식</b> 점수를 나란히 보여줘요. AI 심판은 같은 질문을 두 번 해서 점수가 매번 같은지도 확인해요.</p>
       <form id="f">
         <label>히든 워드</label>
-        <input id="a" value="바다" maxlength="20">
+        <input id="a" value="빙하" maxlength="20">
         <label>비교할 단어 (한 줄에 하나, 최대 30개)</label>
-        <textarea id="b" rows="8">파도
-해변
-물고기
+        <textarea id="b" rows="10">빙산
+얼음
+북극
+남극
+눈
+펭귄
+지구온난화
 여름
-소금
-학교
-연필
-대양</textarea>
-        <button class="btn primary" type="submit">점수 보기</button>
+하늘
+학교</textarea>
+        <button class="btn primary" type="submit" id="go">점수 비교하기</button>
       </form>
       <div id="out"></div>
     </div>
   </main>
   <script>
     const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    async function call(path, a, b) {
+      const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ a, b }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || `오류 (${r.status})`);
+      return j;
+    }
+    const cell = (v) => (v == null ? '<td class="num muted">-</td>' : `<td class="num ${v >= 95 ? 'hi' : ''}">${v}</td>`);
     document.getElementById('f').addEventListener('submit', async (e) => {
       e.preventDefault();
       const out = document.getElementById('out');
-      out.innerHTML = '<p class="muted">계산 중…</p>';
-      const a = document.getElementById('a').value;
-      const b = document.getElementById('b').value.split('\n').map((s) => s.trim()).filter(Boolean);
-      try {
-        const r = await fetch('/api/similarity', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ a, b }) });
-        const j = await r.json();
-        if (!r.ok) throw new Error(j.error || '오류');
-        const rows = j.results.slice().sort((x, y) => y.raw - x.raw).map((x) => `
-          <tr><td>${esc(x.word)}</td><td>${x.raw.toFixed(4)}</td>
-          <td><div class="bar"><i style="width:${x.score}%"></i><b>${x.score}</b></div></td></tr>`).join('');
-        out.innerHTML = `<p class="muted">현재 설정: SIM_LOW = ${j.low}, SIM_HIGH = ${j.high} (원본 값이 SIM_LOW 이하면 0점, SIM_HIGH 이상이면 99점)</p>
-          <table class="tbl"><thead><tr><th>단어</th><th>원본 값</th><th>게임 점수</th></tr></thead><tbody>${rows}</tbody></table>`;
-      } catch (err) {
-        out.innerHTML = `<p class="error">${esc(err.message)}</p>`;
-      }
+      const go = document.getElementById('go');
+      go.disabled = true;
+      out.innerHTML = '<p class="muted">계산 중… (AI 심판은 몇 초 걸려요)</p>';
+      const a = document.getElementById('a').value.trim();
+      const b = [...new Set(document.getElementById('b').value.split('\n').map((s) => s.trim()).filter(Boolean))].slice(0, 30);
+      const [emb, j1, j2] = await Promise.allSettled([call('/api/similarity', a, b), call('/api/judge', a, b), call('/api/judge', a, b)]);
+      const val = (r, w) => (r.status === 'fulfilled' ? (r.value.results.find((x) => x.word === w.replace(/\s+/g, '')) || {}).score : null);
+      const rows = b.map((w) => ({ w, e: val(emb, w), j1: val(j1, w), j2: val(j2, w) }))
+        .sort((x, y) => (y.j1 ?? -1) - (x.j1 ?? -1));
+      const errs = [['지금 방식', emb], ['AI 심판', j1]].filter(([, r]) => r.status === 'rejected').map(([n, r]) => `<p class="error">${n}: ${esc(r.reason.message)}</p>`).join('');
+      const same = rows.filter((r) => r.j1 != null && r.j1 === r.j2).length;
+      const model = j1.status === 'fulfilled' ? j1.value.model : '';
+      out.innerHTML = `${errs}
+        <table class="tbl"><thead><tr><th>단어</th><th class="num">지금 방식</th><th class="num">AI 심판</th><th class="num">AI 심판 (다시)</th></tr></thead>
+        <tbody>${rows.map((r) => `<tr><td>${esc(r.w)}</td>${cell(r.e)}${cell(r.j1)}${cell(r.j2)}</tr>`).join('')}</tbody></table>
+        <p class="diff">AI 심판 두 번 물어봤을 때 같은 점수: ${same}/${rows.length}개${model ? ` · 모델: ${esc(model)}` : ''}</p>`;
+      go.disabled = false;
     });
   </script>
 </body>
