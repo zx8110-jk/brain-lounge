@@ -90,11 +90,11 @@ function scoreFromParts(band, v) {
 
 // 같은 글자 보정 (사용자 규칙, 완화판)
 //  - 힌트에 히든 워드 전체가 들어 있음 (돈→돈다발, 빙하→빙하수): 최소 85점
-//  - 일부 글자만 겹침 (1·2글자는 한 글자, 3글자 이상은 연속 두 글자): AI가 관련 있다고 본 경우(40점 이상)에만 최소 80점
+//  - 일부 글자만 겹침 (1·2글자는 한 글자, 3글자 이상은 연속 두 글자): AI가 관련이 분명하다고 본 경우(70점 이상, 3구간 이상)에만 최소 80점
 //  - 글자 보정만으로는 95점(힌트 종료)이 나오지 않음
 const FULL_MIN = 85;
 const PARTIAL_MIN = 80;
-const PARTIAL_NEEDS = 40;
+const PARTIAL_NEEDS = 70;   // v6: 40 → 70 (빙하→하늘처럼 간접 연상 수준이면 보정 없음)
 function partialOverlap(a, w) {
   if (a.length <= 2) return [...new Set(a)].some((ch) => w.includes(ch));
   for (let i = 0; i + 2 <= a.length; i++) if (w.includes(a.slice(i, i + 2))) return true;
