@@ -10,36 +10,66 @@ let workingModel = null;
 
 // 5단계 구간 [최저, 최고]
 const BANDS = { 1: [95, 99], 2: [85, 94], 3: [70, 84], 4: [40, 69], 5: [0, 39] };
+const W = { identity: 0.5, direct: 0.3, clarity: 0.2 };   // 정체성 일치도 50%, 추리 직결도 30%, 단어 선명도 20%
+
+// 점수 = round(구간최저 + (구간최대 - 구간최저) * (정체성*0.5 + 추리*0.3 + 선명도*0.2) / 10)
+function calcScore(band, identity, direct, clarity) {
+  const [lo, hi] = BANDS[band];
+  const w = identity * W.identity + direct * W.direct + clarity * W.clarity;   // 0~10
+  return Math.round(lo + (hi - lo) * w / 10);
+}
+
+// 채점 예시 (세부 점수 → 점수는 위 계산식으로 자동 계산해서 프롬프트에 넣음)
+const EXAMPLES = [
+  ['빙하', '빙산', 1, 8.0, 8.5, 8.0], ['빙하', '만년설', 1, 5.5, 6.0, 6.5], ['사과', '풋사과', 1, 9.5, 9.0, 9.0],
+  ['빙하', '얼음', 2, 8.5, 7.0, 6.0], ['빙하', '남극', 2, 3.0, 6.5, 6.0], ['사과', '과일', 2, 6.5, 8.5, 3.0], ['사과', '씨', 2, 2.5, 4.0, 5.5],
+  ['빙하', '북극', 3, 6.0, 7.0, 6.5], ['사과', '주스', 3, 4.5, 6.0, 7.0], ['라면', '농심', 3, 3.5, 7.5, 6.5],
+  ['빙하', '바다', 4, 4.0, 5.0, 3.0], ['두더지', '망치', 4, 3.0, 6.5, 6.0], ['사과', '가을', 4, 2.0, 3.5, 3.0],
+  ['빙하', '책상', 5, 0.5, 0.5, 1.0], ['사과', '지하철', 5, 0.0, 0.5, 2.0],
+];
+const exampleText = EXAMPLES.map(([a, w, b, i, d, c]) =>
+  `  ${a}↔${w}: ${b}구간, 정체성 ${i.toFixed(1)} / 추리 ${d.toFixed(1)} / 선명도 ${c.toFixed(1)} → ${calcScore(b, i, d, c)}점`).join('\n');
 
 function buildPrompt(a, list) {
-  return `너는 단어 추리 게임 '히든 워드'의 유사도 심판이야. 히든 워드와 각 힌트 단어의 의미적 거리를 채점해.
+  return `너는 단어 추리 게임 '히든 워드'의 유사도 심판이야. 히든 워드와 각 힌트 단어의 의미적 거리를 평가해.
 
-[채점 순서 — 반드시 이 순서로]
+[평가 순서 — 반드시 이 순서로]
 1단계: 아래 5개 구간 중 어느 구간인지 먼저 판정한다.
-2단계: 판정한 구간의 점수 범위 안에서, 관계의 강도에 따라 정수 점수를 정한다.
+2단계: 구간 안에서의 위치를 정하기 위해 세 가지 세부 항목을 각각 0.0~10.0 (소수점 첫째 자리까지) 로 평가한다.
+  - identity (정체성 일치도): 히든 워드의 본질·핵심 실체·정체성과 얼마나 맞닿아 있는가
+  - direct (추리 직결도): 중간 추리 단계 없이 히든 워드를 떠올리는 데 얼마나 직접적인가
+  - clarity (단어 선명도): 힌트 단어의 뜻이 모호하거나 지나치게 넓지 않고, 이 맥락에서 명확하게 읽히는가
+  최종 점수는 프로그램이 계산하니 너는 점수를 쓰지 마. 같은 구간에 든 단어끼리도 세부 항목이 똑같지 않게, 차이를 꼼꼼히 반영해.
 
 [5단계 구간]
-1구간 95~99점 (종료 구간): 동의어·유의어·핵심 본질이 거의 같은 단어
-  예) 빙하↔빙산·유빙·만년설 / 사과↔능금·풋사과
-2구간 85~94점 (근접 구간): 직접 상위어·핵심 성분·최인접 개념
-  예) 빙하↔얼음·남극·설산 / 사과↔과일·과수원·배
-3구간 70~84점 (연관 구간): 대표 배경·환경·용도·밀접한 특징
-  예) 빙하↔북극·극지방·추위 / 사과↔빨강·주스·껍질
-4구간 40~69점 (간접 구간): 2차 연상·계절·현상
-  예) 빙하↔바다·펭귄·겨울 / 사과↔나무·가을·달콤함
-5구간 0~39점 (무관 구간): 의미적·문맥적 접점이 거의 없는 단어
-  예) 빙하↔책상·피아노·자동차 / 사과↔망치·지하철·구름
+1구간 95~99점 (종료 구간): 동의어·유의어, 거의 같은 개념, 직접 하위 유형, 핵심 본질 그 자체
+2구간 85~94점 (근접 구간): 직접 상위어, 핵심 성분·물질·재료, 최인접 개념 (성분·재료는 원칙적으로 2구간)
+3구간 70~84점 (연관 구간): 대표 배경·환경·용도, 밀접한 특징, 제조사·브랜드
+4구간 40~69점 (간접 구간): 2차 연상, 계절·현상, 대중적인 놀이·속담·관용 표현 속 연상
+5구간 0~39점 (무관 구간): 의미적·문맥적 접점이 거의 없음
+
+[채점 예시]
+${exampleText}
 
 [주의]
+- 1구간은 의미의 본질과 직접성으로만 판정해. 히든 워드와 같은 글자가 들어 있다는 사실은 1구간의 근거가 아니야.
+- 95점 이상은 정말 거의 같은 것을 가리킬 때만. 관련이 깊어도 같은 것이 아니면 2구간 이하야.
 - 다의어는 히든 워드와 가장 밀접한 의미로 해석해.
-- 글자 모양이 같은지는 보지 말고 뜻과 연상만 기준으로 채점해.
-- 의미가 분명히 연결되면 4구간(40점) 이상이야. 무관한데 점수를 주지 마.
+- 의미가 분명히 연결되면 4구간 이상이야. 무관한데 높게 주지 마.
 
 히든 워드: ${a}
 힌트 단어: ${JSON.stringify(list)}
 
-다른 말 없이 JSON 객체만 출력해. 키는 힌트 단어, 값은 {"band": 구간번호, "score": 점수}.
-예: {"단어1": {"band": 3, "score": 76}, "단어2": {"band": 5, "score": 12}}`;
+다른 말 없이 JSON 객체만 출력해. 키는 힌트 단어, 값은 {"band": 구간번호, "identity": 0.0~10.0, "direct": 0.0~10.0, "clarity": 0.0~10.0}.
+예: {"단어1": {"band": 3, "identity": 6.5, "direct": 8.0, "clarity": 5.5}}`;
+}
+
+// AI가 준 세부 항목으로 점수 계산
+function scoreFromParts(band, v) {
+  const f = (x) => Math.max(0, Math.min(10, Number(x)));
+  const i = f(v.identity), d = f(v.direct), c = f(v.clarity);
+  if (![i, d, c].every(Number.isFinite)) return null;
+  return calcScore(band, i, d, c);
 }
 
 // 같은 글자 보정 (사용자 규칙, 완화판)
@@ -95,11 +125,16 @@ async function callModel(model, prompt, key) {
   throw lastErr || new Error('AI 채점 실패');
 }
 
-// AI 답 하나를 {band, score}로 정리. 점수가 구간 밖이면 구간 안으로 맞춤
+// AI 답 하나를 {band, score}로 정리
+//  - 세부 항목(identity·direct·clarity)이 있으면 코드가 구간 안 점수를 계산
+//  - 점수만 왔으면 그 점수를 구간 안으로 맞춰서 사용 (예비용)
 function normalize(v) {
   let band = null, score = null;
-  if (v && typeof v === 'object') { band = Math.round(Number(v.band)); score = Math.round(Number(v.score)); }
-  else score = Math.round(Number(v));
+  if (v && typeof v === 'object') {
+    band = Math.round(Number(v.band));
+    if (BANDS[band] && v.identity != null) score = scoreFromParts(band, v);
+    if (score == null && v.score != null) score = Math.round(Number(v.score));
+  } else score = Math.round(Number(v));
   if (!Number.isFinite(score)) return null;
   score = Math.max(0, Math.min(99, score));
   if (!BANDS[band]) band = Number(Object.keys(BANDS).find((k) => score >= BANDS[k][0] && score <= BANDS[k][1]));
@@ -133,7 +168,11 @@ module.exports = async (req, res) => {
         const n = normalize(raw[w]);
         if (!n) return null;
         const score = applyCharFloor(a, w, n.score);
-        return { word: w, score, band: n.band, aiScore: n.score, adjusted: score !== n.score };
+        const v = raw[w] && typeof raw[w] === 'object' ? raw[w] : {};
+        const num = (x) => (Number.isFinite(Number(x)) ? Math.round(Number(x) * 10) / 10 : null);
+        // 테스트랩에서 확인할 수 있게 세부 항목도 함께 돌려줌
+        return { word: w, score, band: n.band, aiScore: n.score, adjusted: score !== n.score,
+          identity: num(v.identity), direct: num(v.direct), clarity: num(v.clarity) };
       });
       if (results.some((r) => r === null)) throw new Error('일부 단어 점수가 빠졌어요');
       workingModel = model;

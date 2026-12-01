@@ -119,3 +119,8 @@ details ul { padding-left: 20px; color: var(--muted); font-size: .93rem; }
 .hints li.forced { background: rgba(201, 162, 74, .12); border-radius: 8px; padding-left: 4px; padding-right: 4px; }
 .badge.forced-badge { background: var(--accent); color: #1b1606; font-weight: 700; }
 .word-btn small { font-size: .7rem; color: var(--muted); }
+
+/* 게임 방법 */
+.rules p, .rules li { font-size: .93rem; }
+.rules h3 { color: var(--accent); margin-top: 16px; }
+.rules ul { color: var(--text); }
