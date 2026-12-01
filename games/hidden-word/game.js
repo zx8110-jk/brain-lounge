@@ -24,7 +24,7 @@ const NORMAL_RULES = { hintMax: HINT_MAX, hintSec: HINT_SEC, guessSec: GUESS_SEC
 const rulesFor = (round) => (round === SD_ROUND ? SD_RULES : NORMAL_RULES);
 const DEFAULTS = { pieces: 2, target: 25 };  // 피스 기본 보유량(기존 규칙), 목표 점수 기본 스탠다드 25점
 const TARGETS = { 15: '라이트', 25: '스탠다드', 40: '하드코어' };
-const SCORE_VERSION = 'v4';                   // 채점 기준을 바꾸면 버전을 올려서 예전 저장 점수를 안 쓰게 함
+const SCORE_VERSION = 'v5';                   // 채점 기준을 바꾸면 버전을 올려서 예전 저장 점수를 안 쓰게 함
 const HOST_HANDOFF_MS = 10 * 1000;            // 방장이 10초 이상 끊기면 다음 사람에게 방장 위임
 const PRESENTER_SKIP_MS = 60 * 1000;          // 출제자가 60초 이상 끊기면 그 차례 자동 건너뛰기
 const CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
