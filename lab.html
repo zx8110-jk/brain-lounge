@@ -114,7 +114,7 @@
             : `<tr><td>${esc(w)}${x.adjusted ? ' <span class="badge">글자 보정</span>' : ''}</td><td class="num">${x.band ?? '-'}</td><td class="num">${f1(x.identity)}</td><td class="num">${f1(x.direct)}</td><td class="num">${f1(x.clarity)}</td>
                <td class="num ${x.score >= 95 ? 'hi' : ''}">${x.score ?? '-'}</td><td class="num">${y.score ?? '-'}</td></tr>`).join('')}
           </tbody></table></div>
-          <p class="muted">구간: 1 = 95~99 / 2 = 85~94 / 3 = 70~84 / 4 = 40~69 / 5 = 0~39 · 점수 = 구간최저 + 구간폭 × (정체성×0.5 + 추리×0.3 + 선명도×0.2) / 10</p>`;
+          <p class="muted">구간: 1 = 95~99 / 2 = 85~94 / 3 = 70~84 / 4 = 40~69 / 5 = 0~39 · 가중합 = 정체성×0.5 + 추리×0.3 + 선명도×0.2 → 구간별 흔한 범위(1: 6.5~9.5 / 2: 5.5~8.5 / 3: 4.5~7.5 / 4: 2.5~5.5 / 5: 0~3)를 구간 안에 넓게 펴서 점수 계산</p>`;
       } catch (err) {
         out.innerHTML = `<p class="error">${esc(err.message)}</p>`;
       }
