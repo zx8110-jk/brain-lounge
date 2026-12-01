@@ -3,9 +3,9 @@
 친구들이 로그인 없이 링크로 들어와 같이 하는 두뇌게임 모음 사이트예요.
 첫 게임은 **히든 워드**예요. 데블스 플랜: 데드 어게인 5일차 메인 매치를 바탕으로 만든 팬메이드 게임이에요.
 
-- 사이트와 유사도 계산 → **Vercel** (무료)
-- 실시간 방, 점수 → **Firebase Realtime Database** + 익명 로그인 (무료)
-- 단어 유사도 → **Gemini** `gemini-embedding-001` (API 키 필요)
+- 사이트와 유사도 채점 API → **Vercel** (무료, `main`에 올리면 자동 배포)
+- 실시간 방, 점수, 채점 결과 저장 → **Firebase Realtime Database** + 익명 로그인 (무료)
+- 단어 유사도 → **Gemini 생성 모델이 심판**(`/api/judge`, API 키 필요). 사용량 초과 시 다음 모델로 자동 전환
 - 파일 보관 → **GitHub**
 
 ---
@@ -15,13 +15,14 @@
 ```
 brain-lounge/
 ├─ index.html              메인 화면 (게임 목록)
-├─ lab.html                유사도 테스트랩
+├─ lab.html                유사도 테스트랩·점검 도구 (라면·빙하·수영장·화산·두더지 세트 버튼)
 ├─ css/style.css           공통 디자인
 ├─ js/
 │  ├─ site.js              ★ 게임 목록 (새 게임은 여기에 등록)
 │  ├─ firebase.js          Firebase 연결 (건드릴 필요 없음)
 │  └─ firebase-config.js   ★ 2단계에서 내 Firebase 값 붙여넣기
-├─ api/similarity.js       유사도 계산 (Vercel에서 실행됨)
+├─ api/judge.js            ★ 유사도 채점 API (Vercel에서 실행됨, 게임·테스트랩이 사용)
+├─ api/similarity.js       예전 임베딩 방식 (지금은 아무 데서도 안 씀)
 ├─ games/hidden-word/      히든 워드 게임
 │  ├─ index.html
 │  ├─ game.js
@@ -71,6 +72,7 @@ https://aistudio.google.com → **Get API key** → **Create API key** → 나�
 3. Framework Preset은 **Other** 그대로 두기
 4. **Environment Variables** 펼치기 → 아래 1개 추가
    - Key: `GEMINI_API_KEY` / Value: 4단계에서 복사한 키
+   - (선택) Key: `JUDGE_MODEL` / Value: 특정 Gemini 모델 이름. 넣으면 그 모델만 써요. 안 넣으면 `api/judge.js`의 `MODELS` 목록을 앞에서부터 차례로 시도해요.
 5. **Deploy** → 1분 정도 기다리면 `https://brain-lounge-xxxx.vercel.app` 같은 주소가 생겨요.
 
 ## 6단계. 테스트
@@ -80,23 +82,26 @@ https://aistudio.google.com → **Get API key** → **Create API key** → 나�
 2. 메인 화면 → 히든 워드 → **새 방 만들기** → 링크 복사 → 휴대폰이나 다른 브라우저(시크릿 창)로 그 링크에 들어가서 2명으로 시작해 보기
    - "연결에 실패했어요"가 뜨면 → 2단계 2번(익명 로그인)과 6번(firebase-config.js)을 확인해 주세요.
 
-## 7단계. 유사도 점수 보정 (SIM_LOW / SIM_HIGH)
+## 7단계. 유사도 채점 방식과 점수 조정 (`api/judge.js`)
 
-AI가 주는 원본 값(대략 0.5~1.0)을 게임 점수 0~100으로 바꿀 때 쓰는 기준이에요.
+요청: `POST /api/judge` `{ "a": "히든워드", "b": ["힌트1", "힌트2"] }` → 응답: `{ results: [{ word, score, band, aiScore, adjusted, identity, direct, clarity }], model }`
 
-- **원본 값 ≤ SIM_LOW → 0점**, **원본 값 ≥ SIM_HIGH → 99점**, 그 사이는 비례해서 계산 (완전히 같은 단어만 100점)
-- 기본값: `SIM_LOW = 0.82`, `SIM_HIGH = 0.94` (gemini-embedding-001로 실제 측정해서 정한 값)
+1. Gemini(temperature 0)가 5단계 구간을 먼저 정해요.
+   - 1구간 95~99: 동의어·직접 하위 유형 / 2구간 85~94: 직접 상위어·핵심 성분·재료·최인접 개념 / 3구간 70~84: 배경·용도·특징·브랜드 / 4구간 40~69: 간접 연상·계절·놀이·속담 / 5구간 0~39: 무관
+2. 세부 3항목(정체성 일치도·추리 직결도·단어 선명도, 각 0.0~10.0)을 평가하고, 점수는 코드가 계산해요.
+   - 점수 = round(구간최저 + 구간폭 × (정체성×0.5 + 추리×0.3 + 선명도×0.2) / 10)
+   - 힌트가 히든 워드와 완전히 같으면 100점
+3. 같은 글자 보정: 힌트에 히든 워드 전체가 들어가면 최소 85점, 일부 글자만 겹치면 AI 점수가 40점 이상일 때만 최소 80점.
 
-테스트랩에서 여러 단어를 넣어 보고 이렇게 바꾸면 돼요.
+점수가 마음에 안 들면 `api/judge.js`에서 이렇게 고쳐요.
 
-| 이런 느낌이면 | 이렇게 바꾸기 |
+| 이런 느낌이면 | 고칠 곳 |
 |---|---|
-| 전혀 상관없는 단어도 점수가 꽤 높다 | SIM_LOW를 올리기 (예: 0.84) |
-| 관련 있는 단어도 점수가 너무 낮다 | SIM_LOW를 내리기 (예: 0.80) |
-| 95점 이상이 너무 쉽게 나온다 | SIM_HIGH를 올리기 (예: 0.97) |
-| 거의 같은 뜻인데도 95점이 안 나온다 | SIM_HIGH를 내리기 (예: 0.95) |
+| 어떤 종류의 단어가 엉뚱한 구간에 들어간다 | 프롬프트의 `[5단계 구간]` 설명이나 `EXAMPLES`(채점 예시)에 그 종류 예시 추가 |
+| 같은 구간 안에서 점수가 한쪽에 몰린다 | `W`(세 항목 비중)나 `EXAMPLES`의 세부 점수 조정 |
+| 같은 글자 보정이 너무 세거나 약하다 | `FULL_MIN`, `PARTIAL_MIN`, `PARTIAL_NEEDS` |
 
-바꾸는 법: Vercel → 프로젝트 → **Settings → Environment Variables**에 `SIM_LOW`, `SIM_HIGH`를 추가하거나 수정 → **Deployments → 맨 위 배포 … → Redeploy**
+⚠️ 채점 기준을 바꾸면 `games/hidden-word/game.js`의 `SCORE_VERSION`을 올려야 해요(예: `'v3'` → `'v4'`). 게임은 같은 (히든 워드, 힌트) 점수를 Firebase `simcache/버전`에 저장해 두고 다시 쓰기 때문에, 안 올리면 예전 점수가 계속 나와요. 테스트랩은 저장 없이 `/api/judge`를 바로 불러요.
 
 ---
 
@@ -128,5 +133,5 @@ AI가 주는 원본 값(대략 0.5~1.0)을 게임 점수 0~100으로 바꿀 때 
 
 - 히든 워드와 봉투 속 단어는 **본인만**, 추리 답안은 **본인과 출제자만** 읽을 수 있게 Firebase 규칙으로 막혀 있어요. 단, 봉투를 나눠 주는 역할 때문에 **방장 기기에는 봉투 전체 목록이 저장돼요** (화면에는 안 보이지만 개발자 도구로는 볼 수 있음).
 - 출제자 화면이 게임 진행(채점, 다음 단계)을 맡아요. 출제자가 나가면 방장이 "이 출제자 차례 건너뛰기"를 누르면 돼요.
-- `/api/similarity` 주소를 아는 사람은 누구나 호출할 수 있어서, 많이 쓰면 Gemini 무료 사용량을 넘을 수 있어요. 친구끼리 쓰는 정도는 괜찮아요.
+- `/api/judge` 주소를 아는 사람은 누구나 호출할 수 있어서, 많이 쓰면 Gemini 무료 사용량을 넘을 수 있어요. 친구끼리 쓰는 정도는 괜찮아요.
 - 다 끝난 방 데이터는 Firebase에 남아 있어요. 가끔 Realtime Database 화면에서 `rooms`, `secrets`를 지워 정리하면 돼요.
