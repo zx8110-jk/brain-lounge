@@ -19,6 +19,7 @@ const DEFEND_POINTS = { 1: 1, 2: 2, 3: 3 };   // 출제자 방어 점수 (1라�
 const ROUND2_MULT = 2;
 // 서든데스: 동점자끼리 1판 (라운드 번호 3으로 진행), 최대 2차, 힌트 5개·2분, 추리 2분, 점수 1배
 const SD_ROUND = 3;
+const ROUND_END_MS = 20 * 1000;               // 1라운드 결과 화면을 보여 주는 시간
 const SD_RULES = { hintMax: 5, hintSec: 2 * 60, guessSec: 2 * 60, maxPhases: 2 };
 const NORMAL_RULES = { hintMax: HINT_MAX, hintSec: HINT_SEC, guessSec: GUESS_SEC, maxPhases: MAX_PHASES };
 const rulesFor = (round) => (round === SD_ROUND ? SD_RULES : NORMAL_RULES);
@@ -249,6 +250,12 @@ function tick() {
     return;
   }
 
+  // 라운드 결과 화면: 시간이 지나면 방장이 다음 라운드로 넘김
+  if (g.stage === 'roundEnd' && isHost()) {
+    if (now() > g.resultUntil) once('nextRound', () => lockedRun('nextRound', () => update(R('game'), { round: 2, turnIdx: 0, stage: 'pick', phase: 1, turnOver: false })));
+    return;
+  }
+
   // 출제자가 60초 넘게 끊기면 방장이 그 차례를 자동으로 건너뜀 (점수 없음)
   if (isHost() && t.presenter && t.presenter !== me.uid && ['hint', 'guess', 'result'].includes(g.stage)) {
     if (trackOffline(t.presenter) >= PRESENTER_SKIP_MS) {
@@ -365,7 +372,8 @@ async function beginTurn(idx, round) {
   while (idx < order.length && !(P(order[idx]).picked && P(order[idx]).picked[round])) idx++;
   if (idx >= order.length) {
     if (round === 1) {
-      await update(R(), { 'game/round': 2, 'game/turnIdx': 0, 'game/stage': 'pick', 'game/phase': 1, 'game/turnOver': false, turn: null });
+      // 1라운드 끝 → 결과를 잠깐 보여 준 뒤 2라운드 히든 워드 고르기로 (tick에서 넘어감)
+      await update(R(), { 'game/stage': 'roundEnd', 'game/resultUntil': now() + ROUND_END_MS, turn: null });
     } else if (round === 2) {
       await finishGame('complete');
     } else {
@@ -570,7 +578,21 @@ async function grade() {
     });
     if (reached) { upd['game/endAfter'] = 'target'; turnOver = true; }
   }
-  if (turnOver) upd['turn/answer'] = hiddenRaw;
+  if (turnOver) {
+    upd['turn/answer'] = hiddenRaw;
+    // 라운드 결과 화면용 기록: 출제자·히든 워드·결과·이 차례에서 각자 얻은 점수
+    const all = { ...(t.results || {}), [g.phase]: award };
+    const gains = {};
+    Object.values(all).forEach((a) => {
+      if (!a) return;
+      if (a.type === 'solved') a.uids.forEach((u) => { gains[u] = (gains[u] || 0) + a.points; });
+      else gains[t.presenter] = (gains[t.presenter] || 0) + a.points;
+    });
+    upd[`game/history/${g.round}_${g.turnIdx}`] = {
+      round: g.round, turnIdx: g.turnIdx, presenter: t.presenter, answer: hiddenRaw,
+      solved: award.type === 'solved', uids: award.uids || [], phase: g.phase, gains,
+    };
+  }
   upd[`turn/reveals/${g.phase}`] = reveals;
   upd[`turn/results/${g.phase}`] = award;
   upd['game/stage'] = 'result';
@@ -831,6 +853,35 @@ function turnView() {
   ${isHost() && !amP ? `<div class="card">${presOff ? '<p class="error">출제자 연결이 끊겼어요.</p>' : ''}<button class="btn danger" data-act="skip">이 출제자 차례 건너뛰기 (점수 없음)</button></div>` : ''}`;
 }
 
+// 라운드 결과: 차례별 히든 워드·결과와, 이번 라운드에 각자 얻은 점수
+function roundSummary(round) {
+  const g = room.game || {};
+  const turns = Object.values(g.history || {}).filter((h) => h.round === round).sort((a, b) => a.turnIdx - b.turnIdx);
+  if (!turns.length) return '<p class="muted">기록된 차례가 없어요.</p>';
+  const gained = {};
+  const rows = turns.map((h) => {
+    Object.entries(h.gains || {}).forEach(([u, v]) => { gained[u] = (gained[u] || 0) + v; });
+    const out = h.solved
+      ? `<span class="ok">${(h.uids || []).map(pname).map(esc).join(', ')} 정답</span> <span class="muted">(${h.phase}차)</span>`
+      : `<span class="muted">아무도 못 맞힘 → 방어 성공</span>`;
+    return `<li>${esc(pname(h.presenter))}의 히든 워드 <b>${esc(h.answer)}</b> · ${out}</li>`;
+  }).join('');
+  const label = round === SD_ROUND ? '서든데스' : `${round}라운드`;
+  const ids = playerIds().slice().sort((a, b) => (gained[b] || 0) - (gained[a] || 0));
+  const pts = ids.map((u) => `<li><span>${esc(pname(u))}${u === me.uid ? '<span class="badge me">나</span>' : ''}</span><span class="score">+${gained[u] || 0}점</span></li>`).join('');
+  return `<h3>${label} 차례별 결과</h3><ul class="guess-list">${rows}</ul>
+    <h3>${label}에 얻은 점수</h3><ul class="players">${pts}</ul>`;
+}
+
+function roundEndView() {
+  const g = room.game;
+  return `<div class="card">
+    <div class="status"><h2>📊 ${g.round}라운드 결과</h2><span class="timer" data-deadline="${g.resultUntil || 0}"></span></div>
+    <p class="muted">잠시 후 2라운드(점수 2배 · 역순) 히든 워드 고르기가 시작돼요.</p>
+    ${roundSummary(g.round)}
+  </div>`;
+}
+
 function endView() {
   const g = room.game || {};
   const withSd = !!g.sdDone;
@@ -855,6 +906,7 @@ function endView() {
     <p class="result good">${winners.length > 1 ? '공동 우승' : '우승'}: ${winners.map(pname).map(esc).join(', ')} (${P(winners[0]).score || 0}점)</p>
     ${decided}
     <h3>최종 순위</h3><ul class="players">${rows}</ul>
+    ${[1, 2, SD_ROUND].filter((r) => Object.values(g.history || {}).some((h) => h.round === r)).map((r) => `<details class="round-sum"${r === g.round ? ' open' : ''}><summary>${r === SD_ROUND ? '서든데스' : r + '라운드'} 결과 보기</summary>${roundSummary(r)}</details>`).join('')}
     ${isHost() ? '<button class="btn primary block" data-act="lobby">대기실로 돌아가서 다시 하기</button>' : '<p class="muted">방장이 다시 시작할 수 있어요.</p>'}</div>`;
 }
 
@@ -870,6 +922,7 @@ function render() {
   else if (g.stage === 'end' || room.meta.status === 'ended') html += endView();
   else if (g.stage === 'envelope') html += envelopeView();
   else if (g.stage === 'pick') html += pickView();
+  else if (g.stage === 'roundEnd') html += roundEndView();
   else html += turnView();
   html += scoreboard();
   patch(html);
