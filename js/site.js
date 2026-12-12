@@ -9,6 +9,15 @@ export const GAMES = [
     desc: '내 단어는 숨기고, 상대의 단어는 찾아내요. 힌트를 내면 AI가 히든 워드와 얼마나 비슷한지 점수를 매겨요.',
     path: 'games/hidden-word/',
   },
+  {
+    id: 'bible-word',
+    title: '성경 단어 맞히기',
+    emoji: '📖',
+    players: '여럿이 조별로',
+    time: '15~30분',
+    desc: '교회 레크리에이션용. 진행자가 화면에 힌트를 하나씩 띄우면, 아는 사람이 손을 들고 성경 속 인물·물건·장소·동물을 맞혀요.',
+    path: 'games/bible-word/',
+  },
   // { id: 'my-game', title: '새 게임', emoji: '🎲', players: '3~6명', time: '15분', desc: '설명', path: 'games/my-game/' },
 ];
 
