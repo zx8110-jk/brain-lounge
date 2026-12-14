@@ -5,8 +5,8 @@
 // 응답: { results: [{ word, score, band, aiScore, adjusted }], model }
 
 // 쓸 수 있는 모델을 앞에서부터 차례로 시도 (Vercel 환경변수 JUDGE_MODEL로 직접 지정 가능)
-const MODELS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-flash-lite', 'gemini-3.6-flash', 'gemini-2.5-flash'];
-let workingModel = null;
+// 2026-12-14 채점 v8: 기본 모델을 3.1-flash-lite로 (3.5는 '사용자 많음'이 잦고 느림, 섞여서 채점되던 문제). 2.5 계열은 서비스 종료로 뺌
+const MODELS = ['gemini-3.1-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.6-flash'];
 
 // 5단계 구간 [최저, 최고]
 const BANDS = { 1: [95, 99], 2: [85, 94], 3: [70, 84], 4: [40, 69], 5: [0, 39] };
@@ -71,6 +71,7 @@ ${exampleText}
 - 색·모양·크기에 상위어를 붙인 말(예: 노란꽃, 큰새)은 다른 것도 가리킬 수 있으니 1구간이 아니야.
 - 다의어는 히든 워드와 가장 밀접한 의미로 해석해.
 - 의미가 분명히 연결되면 4구간 이상이야. 무관한데 높게 주지 마.
+- 힌트는 적힌 글자 그대로 읽어. 오타나 맞춤법이 틀린 말(예: 고앙이, 바디)을 비슷한 바른 말로 고쳐서 해석하지 마. 바른 말을 잘못 쓴 것으로 보이면 뜻이 없는 말이니 5구간이야. 히든 워드나 그와 관련된 말을 한 글자만 틀리게 쓴 경우도 똑같이 5구간이야.
 
 히든 워드: ${a}
 힌트 단어: ${JSON.stringify(list)}
@@ -180,7 +181,8 @@ module.exports = async (req, res) => {
 
   const ask = list.filter((w) => w !== a);
   const prompt = buildPrompt(a, ask);
-  const candidates = process.env.JUDGE_MODEL ? [process.env.JUDGE_MODEL] : (workingModel ? [workingModel, ...MODELS.filter((m) => m !== workingModel)] : MODELS);
+  // 늘 기본 모델(3.1)부터: 한 번 예비 모델로 넘어가도 계속 예비 모델로 채점하지 않게 (모델이 섞이는 것 방지)
+  const candidates = process.env.JUDGE_MODEL ? [process.env.JUDGE_MODEL] : MODELS;
   let lastErr = null;
   for (const model of candidates) {
     try {
@@ -197,7 +199,6 @@ module.exports = async (req, res) => {
           identity: num(v.identity), direct: num(v.direct), clarity: num(v.clarity) };
       });
       if (results.some((r) => r === null)) throw new Error('일부 단어 점수가 빠졌어요');
-      workingModel = model;
       return res.status(200).json({ results, model });
     } catch (e) {
       lastErr = e;   // 사용량 초과(429)나 모델 오류면 다음 모델로 계속

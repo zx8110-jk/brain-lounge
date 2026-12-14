@@ -27,7 +27,7 @@ const TARGETS = { 15: '라이트', 25: '스탠다드', 40: '하드코어' };
 // 힌트 보기 10개: 구간별 개수 (1구간 95점 이상 3개, 2~4구간에 7개, 관계없는 5구간은 안 넣음). 점수는 출제자에게 보여 주지 않음
 const SUGGEST_PLAN = [[1, 3], [2, 2], [3, 3], [4, 2]];
 const bandOf = (s) => (s >= 95 ? 1 : s >= 85 ? 2 : s >= 70 ? 3 : s >= 40 ? 4 : 5);
-const SCORE_VERSION = 'v7';                  // 채점 기준을 바꾸면 버전을 올려서 예전 저장 점수를 안 쓰게 함
+const SCORE_VERSION = 'v8';                  // 채점 기준을 바꾸면 버전을 올려서 예전 저장 점수를 안 쓰게 함
 const HOST_HANDOFF_MS = 10 * 1000;            // 방장이 10초 이상 끊기면 다음 사람에게 방장 위임
 const PRESENTER_SKIP_MS = 60 * 1000;          // 출제자가 60초 이상 끊기면 그 차례 자동 건너뛰기
 const CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
