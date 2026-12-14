@@ -85,3 +85,10 @@ kbd { background: #f1e9da; border-radius: 6px; padding: 1px 7px; font-family: in
 .lv-btn.lv3 { border-color: #d9822b; color: #d9822b; }
 .lv-btn.lv4 { border-color: #e5484d; color: #e5484d; }
 .lv-btn:hover { background: #fdf8ee; }
+
+/* ───── 주제 고르기 ───── */
+.topic-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; }
+.topic-btn { border: 3px solid var(--line); background: #fff; border-radius: 14px; padding: 10px 6px; font: inherit; font-size: 1.1rem; font-weight: 800; color: var(--text); cursor: pointer; }
+.topic-btn small { display: block; font-size: .75rem; font-weight: 700; color: var(--muted); }
+.topic-btn.on { border-color: var(--accent); background: var(--accent); color: #fff; }
+.topic-btn.on small { color: #fff; opacity: .85; }
