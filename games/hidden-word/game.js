@@ -19,7 +19,6 @@ const DEFEND_POINTS = { 1: 1, 2: 2, 3: 3 };   // 출제자 방어 점수 (1라�
 const ROUND2_MULT = 2;
 // 서든데스: 동점자끼리 1판 (라운드 번호 3으로 진행), 최대 2차, 힌트 5개·2분, 추리 2분, 점수 1배
 const SD_ROUND = 3;
-const ROUND_END_MS = 20 * 1000;               // 1라운드 결과 화면을 보여 주는 시간
 const SD_RULES = { hintMax: 5, hintSec: 2 * 60, guessSec: 2 * 60, maxPhases: 2 };
 const NORMAL_RULES = { hintMax: HINT_MAX, hintSec: HINT_SEC, guessSec: GUESS_SEC, maxPhases: MAX_PHASES };
 const rulesFor = (round) => (round === SD_ROUND ? SD_RULES : NORMAL_RULES);
@@ -253,11 +252,8 @@ function tick() {
     return;
   }
 
-  // 라운드 결과 화면: 시간이 지나면 방장이 다음 라운드로 넘김
-  if (g.stage === 'roundEnd' && isHost()) {
-    if (now() > g.resultUntil) once('nextRound', () => lockedRun('nextRound', () => update(R('game'), { round: 2, turnIdx: 0, stage: 'pick', phase: 1, turnOver: false })));
-    return;
-  }
+  // 라운드 결과 화면: 방장이 '2라운드 시작'을 누를 때까지 기다림 (다 같이 결과를 충분히 보도록)
+  if (g.stage === 'roundEnd') return;
 
   // 출제자가 60초 넘게 끊기면 방장이 그 차례를 자동으로 건너뜀 (점수 없음)
   if (isHost() && t.presenter && t.presenter !== me.uid && ['hint', 'guess', 'result'].includes(g.stage)) {
@@ -376,8 +372,8 @@ async function beginTurn(idx, round) {
   while (idx < order.length && !(P(order[idx]).picked && P(order[idx]).picked[round])) idx++;
   if (idx >= order.length) {
     if (round === 1) {
-      // 1라운드 끝 → 결과를 잠깐 보여 준 뒤 2라운드 히든 워드 고르기로 (tick에서 넘어감)
-      await update(R(), { 'game/stage': 'roundEnd', 'game/resultUntil': now() + ROUND_END_MS, turn: null });
+      // 1라운드 끝 → 결과 화면. 방장이 '2라운드 시작'을 누르면 2라운드 히든 워드 고르기로
+      await update(R(), { 'game/stage': 'roundEnd', turn: null });
     } else if (round === 2) {
       await finishGame('complete');
     } else {
@@ -670,9 +666,12 @@ async function grade() {
       if (a.type === 'solved') a.uids.forEach((u) => { gains[u] = (gains[u] || 0) + a.points; });
       else gains[t.presenter] = (gains[t.presenter] || 0) + a.points;
     });
+    // 이 차례에 나온 힌트와 점수 (낸 순서대로, 차수·강제 공개 표시 포함)
+    const th = t.hints || {};
+    const hints = Object.keys(th).sort().map((id) => ({ w: th[id].word, s: th[id].score, p: th[id].phase, f: !!th[id].forced }));
     upd[`game/history/${g.round}_${g.turnIdx}`] = {
       round: g.round, turnIdx: g.turnIdx, presenter: t.presenter, answer: hiddenRaw,
-      solved: award.type === 'solved', uids: award.uids || [], phase: g.phase, gains,
+      solved: award.type === 'solved', uids: award.uids || [], phase: g.phase, gains, hints,
     };
   }
   upd[`turn/reveals/${g.phase}`] = reveals;
@@ -707,6 +706,7 @@ function rulesCard() {
       <li>${MIN_PLAYERS}~${MAX_PLAYERS}명이 할 수 있어요. (3명 이상 추천)</li>
       <li>봉투를 하나 고르면 단어 ${WORDS_PER_ENVELOPE}개가 들어 있어요. 그중 하나를 <b>히든 워드</b>로 골라요. 나만 볼 수 있어요.</li>
       <li>게임은 <b>2라운드</b>예요. 라운드마다 모두 한 번씩 출제자가 돼요. 2라운드는 1라운드의 반대 순서예요.</li>
+      <li>1라운드가 끝나면 차례마다 정답과 힌트 점수를 보여 줘요. 다 같이 본 뒤 <b>방장이 '2라운드 시작'</b>을 누르면 넘어가요.</li>
     </ul>
 
     <h3>2. 출제자: 힌트 내기</h3>
@@ -948,7 +948,13 @@ function roundSummary(round) {
     const out = h.solved
       ? `<span class="ok">${(h.uids || []).map(pname).map(esc).join(', ')} 정답</span> <span class="muted">(${h.phase}차)</span>`
       : `<span class="muted">아무도 못 맞힘 → 방어 성공</span>`;
-    return `<li>${esc(pname(h.presenter))}의 히든 워드 <b>${esc(h.answer)}</b> · ${out}</li>`;
+    // 힌트별 점수 (차수마다 한 줄)
+    const hs = Array.isArray(h.hints) ? h.hints : Object.values(h.hints || {});
+    const byPhase = {};
+    hs.forEach((x) => { if (x) (byPhase[x.p] = byPhase[x.p] || []).push(x); });
+    const hintRows = Object.keys(byPhase).sort((a, b) => a - b).map((p) => `<div class="hint-sum"><span class="ph">${p}차</span>${byPhase[p].map((x) =>
+      `<span class="hs${x.s >= SOLVE_SCORE ? ' hot' : ''}${x.f ? ' forced' : ''}">${esc(x.w)} <b>${x.s}</b></span>`).join('')}</div>`).join('');
+    return `<li>${esc(pname(h.presenter))}의 히든 워드 <b>${esc(h.answer)}</b> · ${out}${hintRows}</li>`;
   }).join('');
   const label = round === SD_ROUND ? '서든데스' : `${round}라운드`;
   const ids = playerIds().slice().sort((a, b) => (gained[b] || 0) - (gained[a] || 0));
@@ -960,9 +966,10 @@ function roundSummary(round) {
 function roundEndView() {
   const g = room.game;
   return `<div class="card">
-    <div class="status"><h2>📊 ${g.round}라운드 결과</h2><span class="timer" data-deadline="${g.resultUntil || 0}"></span></div>
-    <p class="muted">잠시 후 2라운드(점수 2배 · 역순) 히든 워드 고르기가 시작돼요.</p>
+    <h2>📊 ${g.round}라운드 결과</h2>
     ${roundSummary(g.round)}
+    ${isHost() ? '<button class="btn primary block" data-act="nextRound">2라운드 시작 (점수 2배 · 역순)</button>'
+      : '<p class="muted">다 보셨으면 잠시 기다려 주세요. 방장이 \'2라운드 시작\'을 누르면 넘어가요.</p>'}
   </div>`;
 }
 
@@ -1053,6 +1060,10 @@ const actions = {
   suggest: () => makeSuggestions().catch((e) => toast('오류: ' + e.message)),
   usehint: (d) => { const el = document.getElementById('hintIn'); if (el && !el.disabled) { el.value = d.w; el.focus(); } },
   guess: () => submitGuess().catch((e) => toast('오류: ' + e.message)),
+  nextRound: () => {
+    if (!isHost() || (room.game || {}).stage !== 'roundEnd') return;
+    once('nextRound', () => lockedRun('nextRound', () => update(R('game'), { round: 2, turnIdx: 0, stage: 'pick', phase: 1, turnOver: false })));
+  },
   skip: () => { if (isHost()) once('skip', () => lockedRun('skip', () => beginTurn(room.game.turnIdx + 1, room.game.round))); },
   lobby: () => { if (isHost()) update(R(), { 'meta/status': 'lobby', game: null, turn: null, claims: null, locks: null }); },
 };
