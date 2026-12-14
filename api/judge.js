@@ -114,9 +114,13 @@ async function callModel(model, prompt, key) {
   for (let attempt = 0; attempt < 3; attempt++) {
     if (attempt) await sleep(attempt === 1 ? 700 : 1500);
     let resp, j;
+    // 한 번 물을 때 15초가 넘으면 끊고 다음 모델로 (2026-12-14: 몇 분씩 답이 없는 경우가 있었음. 채점 기준은 그대로)
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 15000);
     try {
       resp = await fetch(url, {
         method: 'POST',
+        signal: ctrl.signal,
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
         body: JSON.stringify({
           contents: [{ role: 'user', parts: [{ text: prompt }] }],
@@ -124,7 +128,10 @@ async function callModel(model, prompt, key) {
         }),
       });
       j = await resp.json().catch(() => ({}));
-    } catch (e) { lastErr = e; continue; }   // 네트워크 오류 → 재시도
+    } catch (e) {
+      if (e.name === 'AbortError') throw new Error(`${model} 응답이 너무 느려요`);   // 느린 모델은 다시 기다리지 않음
+      lastErr = e; continue;   // 네트워크 오류 → 재시도
+    } finally { clearTimeout(timer); }
     if (!resp.ok) {
       const err = new Error((j && j.error && j.error.message) || `Gemini 오류 (${resp.status})`);
       err.status = resp.status;

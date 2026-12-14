@@ -489,9 +489,7 @@ async function makeSuggestions() {
   if (saved && saved.hidden === hidden) return;
   suggesting = true; render();
   try {
-    const r = await fetch('/api/suggest', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ a: hidden }),
-    });
+    const r = await fetchSlow('/api/suggest', { a: hidden }, 25000);
     const j = await r.json().catch(() => ({}));
     if (!r.ok || !j.candidates) throw new Error(j.error || '후보 단어를 받지 못했어요');
     const words = [...new Set(Object.values(j.candidates).flat())]
@@ -505,6 +503,17 @@ async function makeSuggestions() {
   finally { suggesting = false; render(); }
 }
 
+// 서버에 묻되, 너무 오래 걸리면 기다리지 않고 '다시 눌러 주세요'로 (보기 버튼이 한없이 '만드는 중'에 머물지 않게)
+async function fetchSlow(url, body, ms) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  try {
+    return await fetch(url, { method: 'POST', signal: ctrl.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  } catch (e) {
+    throw new Error(e.name === 'AbortError' ? 'AI가 지금 바빠요' : '연결이 불안정해요');
+  } finally { clearTimeout(timer); }
+}
+
 // 여러 단어 점수: 저장된 점수는 그대로 쓰고, 없는 것만 한 번에 채점해서 저장
 async function scoreMany(hidden, words) {
   const scores = {};
@@ -516,9 +525,7 @@ async function scoreMany(hidden, words) {
   }));
   const ask = words.filter((w) => !(w in scores));
   if (ask.length) {
-    const r = await fetch('/api/judge', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ a: hidden, b: ask }),
-    });
+    const r = await fetchSlow('/api/judge', { a: hidden, b: ask }, 40000);
     const j = await r.json().catch(() => ({}));
     if (!r.ok || !Array.isArray(j.results)) throw new Error(j.error || '채점에 실패했어요');
     j.results.forEach((x) => {

@@ -4,8 +4,11 @@
 // 요청: POST /api/suggest  { "a": "히든워드" }
 // 응답: { candidates: { "1": [...], "2": [...], "3": [...], "4": [...] }, model }
 
-const MODELS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-flash-lite', 'gemini-3.6-flash', 'gemini-2.5-flash'];
-let workingModel = null;
+// 보기 후보는 점수와 상관없으니 빠르고 안정적인 모델부터 씀 (채점 모델 순서와는 따로)
+//  2026-12-14 측정: 3.1-flash-lite 2~4초로 안정 / 3.5-flash-lite는 '사용자 많음(503)'이 자주 나고 9초까지 걸림 /
+//  3.6-flash는 503이 15~23초 뒤에 옴 / 2.5 계열은 서비스 종료(404)
+const MODELS = ['gemini-3.1-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.6-flash'];
+const TIMEOUT_MS = 8000;   // 한 모델이 8초 안에 답이 없으면 기다리지 않고 다음 모델로
 
 // 구간마다 몇 개씩 만들지 (실제 채점에서 구간이 달라질 수 있어서 넉넉히)
 const WANT = { 1: 6, 2: 7, 3: 8, 4: 6 };
@@ -40,37 +43,33 @@ function buildPrompt(a) {
 다른 말 없이 JSON 객체만 출력해. 예: {"1": ["단어", ...], "2": [...], "3": [...], "4": [...]}`;
 }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// 한 번만 묻고, 오류·느림(8초 초과)이면 바로 다음 모델로 (같은 모델을 다시 기다리지 않음)
 async function callModel(model, prompt, key) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
-  let lastErr;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    if (attempt) await sleep(attempt === 1 ? 700 : 1500);
-    let resp, j;
-    try {
-      resp = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-        body: JSON.stringify({
-          contents: [{ role: 'user', parts: [{ text: prompt }] }],
-          generationConfig: { temperature: 0.5, responseMimeType: 'application/json' },
-        }),
-      });
-      j = await resp.json().catch(() => ({}));
-    } catch (e) { lastErr = e; continue; }
-    if (!resp.ok) {
-      const err = new Error((j && j.error && j.error.message) || `Gemini 오류 (${resp.status})`);
-      if (resp.status >= 500) { lastErr = err; continue; }
-      throw err;   // 사용량 초과 등은 다음 모델로
-    }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
+  try {
+    const resp = await fetch(url, {
+      method: 'POST',
+      signal: ctrl.signal,
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        generationConfig: { temperature: 0.5, responseMimeType: 'application/json' },
+      }),
+    });
+    const j = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error((j && j.error && j.error.message) || `Gemini 오류 (${resp.status})`);
     const parts = (((j.candidates || [])[0] || {}).content || {}).parts || [];
     const text = parts.filter((p) => !p.thought && typeof p.text === 'string').map((p) => p.text).join('');
     const m = text.match(/\{[\s\S]*\}/);
-    if (!m) { lastErr = new Error('AI 응답을 읽지 못했어요'); continue; }
-    try { return JSON.parse(m[0]); } catch (e) { lastErr = new Error('AI 응답을 읽지 못했어요'); continue; }
-  }
-  throw lastErr || new Error('보기 만들기 실패');
+    if (!m) throw new Error('AI 응답을 읽지 못했어요');
+    return JSON.parse(m[0]);
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error(`${model} 응답이 너무 느려요`);
+    throw e;
+  } finally { clearTimeout(timer); }
 }
 
 module.exports = async (req, res) => {
@@ -86,7 +85,7 @@ module.exports = async (req, res) => {
   if (!/^[가-힣]{1,20}$/.test(a)) return res.status(400).json({ error: '히든 워드를 넣어 주세요' });
 
   const prompt = buildPrompt(a);
-  const models = process.env.JUDGE_MODEL ? [process.env.JUDGE_MODEL] : (workingModel ? [workingModel, ...MODELS.filter((m) => m !== workingModel)] : MODELS);
+  const models = MODELS;   // 늘 빠른 모델부터 (한 번 예비 모델로 넘어가도 다음엔 다시 처음부터)
   let lastErr = null;
   for (const model of models) {
     try {
@@ -99,7 +98,6 @@ module.exports = async (req, res) => {
           .filter((w) => /^[가-힣]{1,12}$/.test(w) && !w.includes(a) && !seen.has(w) && seen.add(w));
       }
       if (!Object.values(candidates).some((l) => l.length)) throw new Error('후보 단어가 없어요');
-      workingModel = model;
       return res.status(200).json({ candidates, model });
     } catch (e) { lastErr = e; }
   }
