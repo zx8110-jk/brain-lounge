@@ -25,7 +25,10 @@ const NORMAL_RULES = { hintMax: HINT_MAX, hintSec: HINT_SEC, guessSec: GUESS_SEC
 const rulesFor = (round) => (round === SD_ROUND ? SD_RULES : NORMAL_RULES);
 const DEFAULTS = { pieces: 2, target: 25 };  // 피스 기본 보유량(기존 규칙), 목표 점수 기본 스탠다드 25점
 const TARGETS = { 15: '라이트', 25: '스탠다드', 40: '하드코어' };
-const SCORE_VERSION = 'v7';                   // 채점 기준을 바꾸면 버전을 올려서 예전 저장 점수를 안 쓰게 함
+// 힌트 보기 10개: 구간별 개수 (1구간 95점 이상 3개, 2~4구간에 7개, 관계없는 5구간은 안 넣음). 점수는 출제자에게 보여 주지 않음
+const SUGGEST_PLAN = [[1, 3], [2, 2], [3, 3], [4, 2]];
+const bandOf = (s) => (s >= 95 ? 1 : s >= 85 ? 2 : s >= 70 ? 3 : s >= 40 ? 4 : 5);
+const SCORE_VERSION = 'v7';                  // 채점 기준을 바꾸면 버전을 올려서 예전 저장 점수를 안 쓰게 함
 const HOST_HANDOFF_MS = 10 * 1000;            // 방장이 10초 이상 끊기면 다음 사람에게 방장 위임
 const PRESENTER_SKIP_MS = 60 * 1000;          // 출제자가 60초 이상 끊기면 그 차례 자동 건너뛰기
 const CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
@@ -33,7 +36,7 @@ const CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 // ───────── 상태 ─────────
 const app = document.getElementById('app');
 let me = null, code = null, room = null, secret = {}, offset = 0;
-let busy = false, sending = false, claiming = false, lastHtml = '', roomLoaded = false;
+let busy = false, sending = false, claiming = false, suggesting = false, lastHtml = '', roomLoaded = false;
 const done = new Set();
 const offlineSince = {};                      // 사람별 연결 끊긴 시각 (이 기기에서 관찰)
 
@@ -313,6 +316,7 @@ async function startGame() {
   ps.forEach((uid) => {
     upd[`secrets/${code}/${uid}/envelope`] = null;
     upd[`secrets/${code}/${uid}/hidden`] = null;
+    upd[`secrets/${code}/${uid}/suggest`] = null;
     upd[`rooms/${code}/players/${uid}/score`] = 0;
     upd[`rooms/${code}/players/${uid}/pieces`] = st.pieces;
     upd[`rooms/${code}/players/${uid}/picked`] = null;
@@ -476,6 +480,84 @@ async function getScore(hidden, w) {
   return score;
 }
 
+// 힌트 보기 10개 만들기 (출제자만)
+//  1) AI가 구간별 후보 단어를 넉넉히 만들고  2) 실제 채점(/api/judge)으로 점수를 매겨 저장해 두고
+//  3) 점수에 맞춰 1구간 3개 + 나머지 구간 7개를 골라 섞어서 내 비밀 공간에 단어만 저장 (점수는 저장·표시 안 함)
+//  점수를 미리 저장해 두기 때문에, 보기 단어를 힌트로 내면 고를 때 매긴 점수가 그대로 나와요.
+async function makeSuggestions() {
+  const g = room.game;
+  if (g.stage !== 'hint' || (room.turn || {}).presenter !== me.uid || suggesting) return;
+  const hidden = secret.hidden && secret.hidden[g.round];
+  if (!hidden) return toast('히든 워드를 찾을 수 없어요.');
+  const saved = secret.suggest && secret.suggest[g.round];
+  if (saved && saved.hidden === hidden) return;
+  suggesting = true; render();
+  try {
+    const r = await fetch('/api/suggest', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ a: hidden }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || !j.candidates) throw new Error(j.error || '후보 단어를 받지 못했어요');
+    const words = [...new Set(Object.values(j.candidates).flat())]
+      .map(norm).filter((w) => isHangulNoun(w) && w !== hidden && !w.includes(hidden)).slice(0, 30);
+    if (!words.length) throw new Error('후보 단어가 없어요');
+    const scores = await scoreMany(hidden, words);
+    const pick = pickSuggestions(scores);
+    if (!pick.length) throw new Error('후보 점수를 받지 못했어요');
+    await set(ref(db, `secrets/${code}/${me.uid}/suggest/${g.round}`), { hidden, words: pick });
+  } catch (e) { toast('보기를 만들지 못했어요. 다시 눌러 주세요. (' + e.message + ')'); }
+  finally { suggesting = false; render(); }
+}
+
+// 여러 단어 점수: 저장된 점수는 그대로 쓰고, 없는 것만 한 번에 채점해서 저장
+async function scoreMany(hidden, words) {
+  const scores = {};
+  await Promise.all(words.map(async (w) => {
+    try {
+      const c = await get(ref(db, `simcache/${SCORE_VERSION}/${hidden}/${w}`));
+      if (c.exists() && Number.isFinite(c.val())) scores[w] = c.val();
+    } catch (e) { /* 못 읽으면 새로 채점 */ }
+  }));
+  const ask = words.filter((w) => !(w in scores));
+  if (ask.length) {
+    const r = await fetch('/api/judge', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ a: hidden, b: ask }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || !Array.isArray(j.results)) throw new Error(j.error || '채점에 실패했어요');
+    j.results.forEach((x) => {
+      if (!x || !ask.includes(x.word) || !Number.isFinite(x.score)) return;
+      scores[x.word] = x.score;
+      set(ref(db, `simcache/${SCORE_VERSION}/${hidden}/${x.word}`), x.score).catch(() => { /* 이미 저장돼 있으면 무시 */ });
+    });
+  }
+  return scores;
+}
+
+// 구간별 개수에 맞춰 고르기. 어떤 구간이 모자라면 1구간이 아닌 남은 단어(점수 높은 순)로 채움
+function pickSuggestions(scores) {
+  const byBand = { 1: [], 2: [], 3: [], 4: [], 5: [] };
+  Object.entries(scores).forEach(([w, s]) => byBand[bandOf(s)].push(w));
+  Object.keys(byBand).forEach((b) => { byBand[b] = shuffle(byBand[b]); });
+  const out = [];
+  SUGGEST_PLAN.forEach(([b, n]) => out.push(...byBand[b].splice(0, n)));
+  const total = SUGGEST_PLAN.reduce((s, [, n]) => s + n, 0);
+  const rest = [2, 3, 4].flatMap((b) => byBand[b]).sort((a, b) => scores[b] - scores[a]);   // 관계없는 말(5구간)로는 채우지 않음
+  while (out.length < total && rest.length) out.push(rest.shift());
+  return shuffle(out);
+}
+
+function suggestBox(g) {
+  const hidden = secret.hidden && secret.hidden[g.round];
+  const s = secret.suggest && secret.suggest[g.round];
+  if (!s || s.hidden !== hidden || !Array.isArray(s.words)) {
+    return `<button class="btn block" data-act="suggest" ${suggesting ? 'disabled' : ''}>${suggesting ? '💡 보기 만드는 중… (5초쯤 걸려요)' : '💡 뭘 낼지 모르겠으면 보기 10개 보기'}</button>`;
+  }
+  const used = Object.values((room.turn && room.turn.hints) || {}).map((h) => h.word);
+  return `<p class="muted">💡 보기를 누르면 힌트 칸에 들어가요. 점수는 내기 전까지 알 수 없어요.</p>
+    <div class="words">${s.words.map((w) => `<button class="btn word-btn" data-act="usehint" data-w="${esc(w)}" ${used.includes(w) ? 'disabled' : ''}>${esc(w)}</button>`).join('')}</div>`;
+}
+
 // 힌트 단계 종료: 95점 미달이면 이번 차수 최고 점수 힌트를 '강제 공개'로 표시하고 추리로
 async function endHintPhase() {
   const ph = phaseHints();
@@ -633,6 +715,7 @@ function rulesCard() {
       <li>힌트가 <b>${SOLVE_SCORE}점 이상</b>(거의 같은 뜻)이 나오면 힌트가 바로 끝나요.</li>
       <li>그렇지 않으면 <b>${HINT_MAX}개를 다 내거나 15분</b>이 지날 때까지 계속 내야 해요. 끝나면 가장 높은 점수의 힌트에 <b>'강제 공개'</b> 표시가 붙어요.</li>
       <li>💡 너무 가까운 힌트를 내면 다들 맞히고, 너무 먼 힌트만 내면 ${HINT_MAX}개를 채워야 해요.</li>
+      <li>💡 뭘 낼지 모르겠으면 <b>'보기 10개 보기'</b>를 눌러요. 아주 가까운 말부터 먼 말까지 섞여 나오고, 점수는 내기 전까지 알 수 없어요. 보기는 출제자에게만 보여요.</li>
     </ul>
 
     <h3>3. 나머지 사람: 정답 맞히기</h3>
@@ -800,7 +883,8 @@ function turnView() {
       main = `<p>히든 워드와 관련된 한글 명사를 힌트로 내세요. 힌트와 점수는 모두에게 공개돼요.</p>
         <form data-act="hint" class="row"><input id="hintIn" maxlength="12" autocomplete="off" placeholder="힌트 단어" ${sending ? 'disabled' : ''}>
         <button class="btn primary" type="submit" ${sending ? 'disabled' : ''}>${sending ? '계산 중…' : '내기'}</button></form>
-        <p class="muted">${ph.length}/${rules.hintMax}개 · ${SOLVE_SCORE}점 이상이 나오거나 ${rules.hintMax}개·${rules.hintSec / 60}분이 되면 추리로 넘어가요.</p>`;
+        <p class="muted">${ph.length}/${rules.hintMax}개 · ${SOLVE_SCORE}점 이상이 나오거나 ${rules.hintMax}개·${rules.hintSec / 60}분이 되면 추리로 넘어가요.</p>
+        ${suggestBox(g)}`;
     } else {
       main = `<p><b>${esc(pname(pres))}</b>님이 힌트를 내는 중이에요. (${ph.length}/${rules.hintMax}개)</p>`;
     }
@@ -966,6 +1050,8 @@ const actions = {
   envelope: (d) => claimEnvelope(Number(d.k)).catch((e) => toast('오류: ' + e.message)),
   pick: (d) => pickWord(d.w).catch((e) => toast('오류: ' + e.message)),
   hint: () => submitHint(document.getElementById('hintIn').value),
+  suggest: () => makeSuggestions().catch((e) => toast('오류: ' + e.message)),
+  usehint: (d) => { const el = document.getElementById('hintIn'); if (el && !el.disabled) { el.value = d.w; el.focus(); } },
   guess: () => submitGuess().catch((e) => toast('오류: ' + e.message)),
   skip: () => { if (isHost()) once('skip', () => lockedRun('skip', () => beginTurn(room.game.turnIdx + 1, room.game.round))); },
   lobby: () => { if (isHost()) update(R(), { 'meta/status': 'lobby', game: null, turn: null, claims: null, locks: null }); },
