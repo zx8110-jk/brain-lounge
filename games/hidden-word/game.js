@@ -293,9 +293,16 @@ function allGuessed() {
   return guessers().every((u) => sub[u]);
 }
 
+// 지난 판들에 봉투로 나왔던 단어는 다음 판에 빼요 (시작 버튼을 누른 폰에 기억). 남은 단어가 모자라면 기록을 지우고 처음부터.
+const DEALT_KEY = 'hw-dealt-v1';
 function makeEnvelopes(envCount) {
-  const deck = shuffle(WORDS), envelopes = [];
+  const need = envCount * WORDS_PER_ENVELOPE;
+  let dealt = []; try { dealt = JSON.parse(lsGet(DEALT_KEY) || '[]'); } catch (e) { dealt = []; }
+  let pool = WORDS.filter((w) => !dealt.includes(w));
+  if (pool.length < need) { dealt = []; pool = WORDS.slice(); }
+  const deck = shuffle(pool), envelopes = [];
   for (let i = 0; i < envCount; i++) envelopes.push(deck.slice(i * WORDS_PER_ENVELOPE, (i + 1) * WORDS_PER_ENVELOPE));
+  lsSet(DEALT_KEY, JSON.stringify(dealt.concat(deck.slice(0, need))));
   return envelopes;
 }
 
@@ -307,6 +314,11 @@ async function startGame() {
   const order = shuffle(ps);
   const envCount = ps.length + 1;               // 참가자 수 + 1개 (남는 1개는 사용하지 않음)
   if (WORDS.length < envCount * WORDS_PER_ENVELOPE) { toast('단어가 부족해요. words.js에 단어를 추가해 주세요.'); return; }
+  // 바로 전 판 봉투 단어도 빼요 (이 기능이 생기기 전에 시작한 판까지 포함)
+  try {
+    const prev = (await get(ref(db, `secrets/${code}/${me.uid}/deck`))).val();
+    if (prev) { const d = JSON.parse(lsGet(DEALT_KEY) || '[]'); lsSet(DEALT_KEY, JSON.stringify([...new Set(d.concat([].concat(...Object.values(prev).map((e) => Object.values(e)))))])); }
+  } catch (e) { /* 못 읽어도 시작은 됨 */ }
   const envelopes = makeEnvelopes(envCount);
   const upd = {};
   ps.forEach((uid) => {
