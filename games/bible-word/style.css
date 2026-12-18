@@ -92,3 +92,28 @@ kbd { background: #f1e9da; border-radius: 6px; padding: 1px 7px; font-family: in
 .topic-btn small { display: block; font-size: .75rem; font-weight: 700; color: var(--muted); }
 .topic-btn.on { border-color: var(--accent); background: var(--accent); color: #fff; }
 .topic-btn.on small { color: #fff; opacity: .85; }
+
+/* ───── 참가자·점수 ───── */
+.names { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px; }
+.name-row { display: flex; align-items: center; gap: 6px; }
+.name-row > span { width: 1.6em; text-align: center; color: var(--muted); font-weight: 800; }
+.name-row input { flex: 1; min-width: 0; font: inherit; font-size: 1.1rem; padding: 8px 10px; border: 2px solid var(--line); border-radius: 10px; }
+.name-row .ctl { padding: 8px 12px; font-size: .9rem; }
+.chk { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: .95rem; }
+.who { margin-bottom: 8px; }
+.pbtn { border: 3px solid var(--line); background: #fff; border-radius: 99px; padding: 6px 16px; font-size: 1.1rem; font-weight: 800; color: var(--text); }
+.pbtn:hover { border-color: var(--good); }
+.pbtn.on { background: var(--good); border-color: var(--good); color: #fff; }
+.board { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; }
+.board li { display: flex; align-items: center; gap: 10px; background: #fff; border: 2px solid var(--line); border-radius: 14px; padding: 8px 14px; }
+.board li.top1 { border-color: var(--accent); background: #fff4e3; }
+.board .rk { width: 2.4em; font-weight: 900; text-align: center; }
+.board .nm { font-weight: 800; }
+.board .sub { flex: 1; color: var(--muted); font-size: .85rem; }
+.board .sc { font-weight: 900; color: var(--accent); min-width: 3em; text-align: right; }
+.board .adj { border: 0; background: #f1e9da; border-radius: 8px; padding: 4px 10px; font-weight: 800; }
+.board.big li { font-size: clamp(1.2rem, min(2.6vw, 4.2vh), 2.4rem); padding: .6vh 24px; }
+.overlay { position: fixed; inset: 0; background: rgba(43, 36, 24, .55); display: grid; place-items: center; padding: 20px; z-index: 10; cursor: pointer; }
+.ov-box { background: var(--bg); border-radius: 24px; padding: 20px 28px; width: min(900px, 100%); max-height: 100%; overflow: auto; text-align: center; }
+.ov-box h1 { margin: 0 0 12px; font-size: clamp(1.8rem, 4vw, 3rem); }
+.end-board { width: min(800px, 100%); margin-bottom: 24px; }
