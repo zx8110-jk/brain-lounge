@@ -21,7 +21,7 @@ const qKey = () => `${S.topic}:${S.qi}`;
 const ptsNow = () => PTS;
 // 순위: 총점 → 어려움·아주 어려움 맞힌 개수 → 맞힌 개수 → 같으면 공동 순위
 function ranking() {
-  const rows = P.names.map((name, i) => ({ i, name, score: P.adj[i] || 0, hard: 0, right: 0 }));
+  const rows = P.names.map((name, i) => ({ i, name, score: P.adj[i] || 0, hard: (P.hard && P.hard[i]) || 0, right: 0 }));
   Object.values(P.awards).forEach((a) => { const r = rows[a.p]; if (!r) return; r.score += a.pts; r.right++; if (a.lv >= 3) r.hard++; });
   rows.sort((x, y) => y.score - x.score || y.hard - x.hard || y.right - x.right);
   rows.forEach((r, k) => { const b = rows[k - 1]; r.rank = b && b.score === r.score && b.hard === r.hard && b.right === r.right ? b.rank : k + 1; });
@@ -30,7 +30,7 @@ function ranking() {
 function boardHTML(big) {
   const medal = { 1: '🥇', 2: '🥈', 3: '🥉' };
   const rows = ranking().map((r) => `<li class="${r.rank === 1 && r.score > 0 ? 'top1' : ''}"><span class="rk">${r.score > 0 ? medal[r.rank] || r.rank + '위' : '–'}</span>
-      <span class="nm">${esc(r.name)}</span><span class="sub">${r.right}개 맞힘${r.hard ? ` · 어려운 문제 ${r.hard}` : ''}</span>
+      <span class="nm">${esc(r.name)}</span><span class="sub">${r.hard ? `어려운 문제 ${r.hard}` : ''}</span>
       ${big ? '' : `<button class="adj" data-a="adj" data-p="${r.i}" data-d="-1">−1</button><button class="adj" data-a="adj" data-p="${r.i}" data-d="1">+1</button>`}
       <b class="sc">${r.score}점</b></li>`).join('');
   return `<ol class="board ${big ? 'big' : ''}">${rows}</ol>`;
@@ -64,14 +64,18 @@ const act = {
   prev() { if (first()) return; S.qi = order()[pos() - 1]; S.shown = 1; S.revealed = false; save(); render(); },
   finish() { if (confirm('지금 게임을 끝낼까요?')) { S.screen = 'end'; save(); render(); } },
   setup() { S.screen = 'setup'; S.pick = S.topic; save(); render(); },
+  // 이름을 한 번 누를 때마다 +1점 (두 번 누르면 2점). 잘못 눌렀으면 옆의 −로 1점씩 빼요.
   award(p) {
-    const k = qKey();
-    if (P.awards[k] && P.awards[k].p === p) delete P.awards[k]; // 같은 사람 다시 누르면 취소
-    else P.awards[k] = { p, pts: ptsNow(), lv: cur().lv };
-    saveP(); if (!S.revealed) { S.revealed = true; save(); } render();
+    P.adj[p] = (P.adj[p] || 0) + 1;
+    if (S.screen === 'play' && cur() && cur().lv >= 3) { P.hard = P.hard || {}; P.hard[p] = (P.hard[p] || 0) + 1; }
+    saveP(); render();
   },
   board() { P.board = !P.board; saveP(); render(); },
-  adj(p, d) { P.adj[p] = (P.adj[p] || 0) + d; saveP(); render(); },
+  adj(p, d) {
+    P.adj[p] = (P.adj[p] || 0) + d;
+    if (d < 0 && P.hard && P.hard[p] && P.adj[p] < P.hard[p]) P.hard[p] = P.adj[p] > 0 ? P.adj[p] : 0;
+    saveP(); render();
+  },
   full() { if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {}); else document.exitFullscreen(); },
 };
 
@@ -106,13 +110,13 @@ function setupView() {
       <div class="ctl-row" style="justify-content:flex-start;margin-top:10px">
         <button class="ctl" data-a="addP">＋ 참가자 추가</button></div>
       <p class="muted" style="margin:10px 0 0">점수: 맞히면 <b>1점</b>씩</p>
-      ${Object.keys(P.awards).length || Object.keys(P.adj).length ? `<h2 style="margin-top:14px">🏆 지금 점수</h2>${boardHTML(false)}
+      ${Object.values(P.adj).some((v) => v) ? `<h2 style="margin-top:14px">🏆 지금 점수</h2>${boardHTML(false)}
       <button class="link-btn" data-a="resetScore">점수 모두 0점으로 지우기</button>` : ''}</div>
     <div class="box"><h2>🎤 진행 방법</h2>
       <ul class="keys">
         <li>노트북을 빔프로젝터나 TV에 연결하고 <b>전체 화면</b>(<kbd>F</kbd>)으로 띄워 주세요.</li>
         <li>힌트는 3개예요. <b>① 살짝 힌트 → ② 의미 있는 힌트 → ③ 결정적인 힌트</b> 순서로 하나씩 나와요.</li>
-        <li>개인전이에요. 누가 맞히면 화면 아래 <b>그 사람 이름</b>을 누르세요. 정답이 공개되고 점수가 자동으로 올라가요. (잘못 눌렀으면 한 번 더 누르면 취소)</li>
+        <li>개인전이에요. 화면 아래 <b>이름을 누를 때마다 1점</b>씩 올라가요(두 번 누르면 2점). 잘못 눌렀으면 이름 옆 <b>−</b>를 누르면 1점 빠져요. 점수는 이름 옆에 항상 보여요.</li>
         <li><kbd>S</kbd> 또는 <b>🏆 점수판</b> 버튼으로 순위를 크게 띄울 수 있어요. 동점이면 어려운 문제를 더 많이 맞힌 사람이 앞서요.</li>
         <li>누군가 맞히거나 힌트 3개로도 못 맞히면 <b>정답 공개</b>를 누르세요.</li>
         <li>키보드: <kbd>스페이스</kbd>/<kbd>→</kbd> 다음 힌트 → 정답 공개 → 다음 문제 · <kbd>Enter</kbd> 바로 정답 공개 · <kbd>←</kbd> 이전 문제 · <kbd>Backspace</kbd> 정답 다시 가리기</li>
@@ -136,9 +140,10 @@ function playView() {
     : `<button class="ctl" data-a="prev" ${first() ? 'disabled' : ''}>◀ 이전 문제</button>
        <button class="ctl main" data-a="nextHint" ${S.shown >= w.h.length ? 'disabled' : ''}>다음 힌트 ▶</button>
        <button class="ctl ${S.shown >= w.h.length ? 'main' : ''}" data-a="reveal">정답 공개</button>`;
-  const aw = P.awards[qKey()];
-  const who = `<div class="ctl-row who"><span class="muted">${aw ? '맞힌 사람:' : '누가 맞혔나요?'}</span>
-      ${P.names.map((n, i) => `<button class="pbtn ${aw && aw.p === i ? 'on' : ''}" data-a="award" data-p="${i}">${esc(n)}${aw && aw.p === i ? ` +${aw.pts}` : ''}</button>`).join('')}</div>`;
+  // 이름 버튼에 지금까지 총점을 항상 같이 보여 줘요 (점수판을 따로 안 열어도 보이게)
+  const tot = {}; ranking().forEach((r) => { tot[r.i] = r; });
+  const who = `<div class="who-head muted">이름을 누를 때마다 <b>+1점</b> · 잘못 눌렀으면 <b>−</b>로 1점 빼기</div><div class="ctl-row who">
+      ${P.names.map((n, i) => `<span class="pchip ${tot[i].rank === 1 && tot[i].score > 0 ? 'lead' : ''}"><button class="pbtn" data-a="award" data-p="${i}">${esc(n)} <b class="pscore">${tot[i].score}</b></button><button class="pminus" data-a="adj" data-p="${i}" data-d="-1" ${tot[i].score > 0 ? '' : 'disabled'}>−</button></span>`).join('')}</div>`;
   const where = S.lv ? `${LEVELS[S.lv]}만 ${pos() + 1} / ${order().length} · ${S.qi + 1}번 문제` : `${S.qi + 1} / ${W().length}번 문제`;
   return `<div class="top"><span class="q">${T().emoji} ${esc(T().name)} · ${where}</span>
       <span><button data-a="board">🏆 점수판</button> <button data-a="full">⛶ 전체 화면</button> <button data-a="setup">⚙ 처음 화면</button> <button data-a="finish">끝내기</button></span></div>
@@ -183,9 +188,10 @@ app.addEventListener('click', (e) => {
     const fix = (j) => (j > i ? j - 1 : j);
     Object.keys(P.awards).forEach((k) => { if (P.awards[k].p === i) delete P.awards[k]; else P.awards[k].p = fix(P.awards[k].p); });
     const adj = {}; Object.keys(P.adj).forEach((j) => { if (Number(j) !== i) adj[fix(Number(j))] = P.adj[j]; }); P.adj = adj;
+    const hd = {}; Object.keys(P.hard || {}).forEach((j) => { if (Number(j) !== i) hd[fix(Number(j))] = P.hard[j]; }); P.hard = hd;
     saveP(); render(); return;
   }
-  if (a === 'resetScore') { if (confirm('모든 점수를 0점으로 지울까요?')) { P.awards = {}; P.adj = {}; saveP(); render(); } return; }
+  if (a === 'resetScore') { if (confirm('모든 점수를 0점으로 지울까요?')) { P.awards = {}; P.adj = {}; P.hard = {}; saveP(); render(); } return; }
   if (a === 'pick') { S.pick = b.dataset.t; save(); render(); return; }
   if (a === 'start') { if (okToRestart(`${name} 1번 문제부터 새로 시작할까요?`)) act.start(0, 0, topic); return; }
   if (a === 'resume') { S.screen = 'play'; save(); render(); return; }
