@@ -10,7 +10,7 @@ const MIN_PLAYERS = 2;
 const MAX_PLAYERS = 8;
 const WORDS_PER_ENVELOPE = 5;
 const MAX_PHASES = 3;                         // 출제자당 최대 3차
-const SOLVE_SCORE = 95;                       // 이 점수 이상 힌트가 나오면 힌트 단계 즉시 종료
+const SOLVE_SCORE = 90;                       // 이 점수 이상 힌트가 나오면 힌트 단계 즉시 종료
 const HINT_MAX = 10;                          // 차수마다 힌트 최대 10개
 const HINT_SEC = 15 * 60;                     // 힌트 단계 15분
 const GUESS_SEC = 5 * 60;                     // 추리 단계 5분
@@ -561,7 +561,7 @@ function suggestBox(g) {
     <div class="words">${s.words.map((w) => `<button class="btn word-btn" data-act="usehint" data-w="${esc(w)}" ${used.includes(w) ? 'disabled' : ''}>${esc(w)}</button>`).join('')}</div>`;
 }
 
-// 힌트 단계 종료: 95점 미달이면 이번 차수 최고 점수 힌트를 '강제 공개'로 표시하고 추리로
+// 힌트 단계 종료: 90점 미달이면 이번 차수 최고 점수 힌트를 '강제 공개'로 표시하고 추리로
 async function endHintPhase() {
   const ph = phaseHints();
   const upd = {};
